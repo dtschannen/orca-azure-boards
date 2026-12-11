@@ -17,8 +17,19 @@ test('renders what the worker writes: blocks, lists, tables, marks, links', () =
     '<p>See <a href="https://example.com/a_b?x=1&amp;y=(2)">the <strong>docs</strong></a>, ' +
       '<a href="https://example.com/c_d_e">https://example.com/c_d_e</a>. <s>old</s> <em>[image: shot]</em></p>'
   )
+  // Pictures wait for the worker in data-src; a linked picture keeps its link.
+  assert.equal(
+    markdownToHtml('[![a "b"](<https://o.example/_apis/wit/attachments/1?fileName=x(1).png>)](<https://o.example/full>)'),
+    '<p><a href="https://o.example/full"><img data-src="https://o.example/_apis/wit/attachments/1?fileName=x(1).png" alt="a &quot;b&quot;"></a></p>'
+  )
+  // Work item mentions, but not colours, anchors in addresses or numbers inside words.
+  assert.equal(
+    markdownToHtml('Since #6280 (#12) x#3 #fff #12ab https://example.com/#4'),
+    '<p>Since <a href="#6280">#6280</a> (<a href="#12">#12</a>) x#3 #fff #12ab <a href="https://example.com/#4">https://example.com/#4</a></p>'
+  )
   assert.equal(markdownToHtml('- a\n- b\n\n- c\n  more\ntext'), '<ul><li>a</li><li>b</li><li>c<br>more</li></ul><p>text</p>')
   assert.equal(markdownToHtml('snake_case_name and 2 * 3 * 4'), '<p>snake_case_name and 2 * 3 * 4</p>')
+  assert.equal(markdownToHtml('*[image: a]*text *[image]*'), '<p><em>[image: a]</em>text <em>[image]</em></p>')
 })
 
 test('never lets work item text become markup', () => {
@@ -28,12 +39,17 @@ test('never lets work item text become markup', () => {
       '[x](javascript:alert(3)) [y](<https://a.example/"onmouseover="alert(4)>)',
       '`<b onclick=alert(5)>`',
       '\u00000\u0000',
-      '| <i>h</i> |\n| --- |\n| <svg onload=alert(6)> |'
+      '| <i>h</i> |\n| --- |\n| <svg onload=alert(6)> |',
+      '![x" onerror="alert(7)](<https://a.example/i.png"onload="alert(8)>) ![y](javascript:alert(9))'
     ].join('\n\n')
   )
-  // Only the tags the renderer writes itself, and no attribute but an http(s) href.
+  // Only the tags the renderer writes itself, and no attribute but href, data-src and alt, each
+  // closed by its own quote: quotes from the text are escaped.
   const tags = [...html.matchAll(/<\/?([a-z0-9]+)([^>]*)>/g)]
-  assert.ok(tags.every(([, tag]) => /^(p|a|code|table|thead|tbody|tr|th|td|br)$/.test(tag)), html)
-  assert.deepEqual(tags.map(([, , attributes]) => attributes).filter(Boolean), [' href="https://a.example/&quot;onmouseover=&quot;alert(4)"'])
+  assert.ok(tags.every(([, tag]) => /^(p|a|code|table|thead|tbody|tr|th|td|br|img|em)$/.test(tag)), html)
+  assert.deepEqual(tags.map(([, , attributes]) => attributes).filter(Boolean), [
+    ' href="https://a.example/&quot;onmouseover=&quot;alert(4)"',
+    ' data-src="https://a.example/i.png&quot;onload=&quot;alert(8)" alt="x&quot; onerror=&quot;alert(7)"'
+  ])
   assert.ok(!html.includes('javascript:alert(3)">'))
 })

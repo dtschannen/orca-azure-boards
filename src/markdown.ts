@@ -21,12 +21,19 @@ function inline(source: string): string {
   const keep = (html: string) => `\u0000${kept.push(html) - 1}\u0000`
   const link = (url: string, text: string) => keep(`<a href="${url}">${text}</a>`)
   const text = escapeHtml(source.replace(/`([^`]+)`/g, (_, code: string) => keep(`<code>${escapeHtml(code)}</code>`)))
-    // Images cannot load here: the panel has no network.
+    // The panel has no network: a picture carries its address in data-src and the panel asks the
+    // worker for it. Without a web address it stays a note.
+    .replace(/!\[([^\]]*)\]\(&lt;(https?:\/\/[^\s]+?)&gt;\)/g, (_, alt: string, url: string) => keep(`<img data-src="${url}" alt="${alt}">`))
+    .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_, alt: string, url: string) => keep(`<img data-src="${url}" alt="${alt}">`))
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt: string) => keep(`<em>[image${alt ? `: ${alt}` : ''}]</em>`))
+    // The worker's note for a picture without a web address, also when text follows it directly.
+    .replace(/\*(\[image(?:: [^\]]*)?\])\*/g, (_, note: string) => keep(`<em>${note}</em>`))
     .replace(/\[([^\]]+)\]\(&lt;(https?:\/\/[^\s]+?)&gt;\)/g, (_, label: string, url: string) => link(url, marks(label)))
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label: string, url: string) => link(url, marks(label)))
     .replace(/&lt;(https?:\/\/[^\s]+?)&gt;/g, (_, url: string) => link(url, url))
     .replace(/(^|[\s(])(https?:\/\/[^\s<]*[^\s<.,;:!?)])/g, (_, before: string, url: string) => before + link(url, url))
+    // "#123" is a work item, as in Azure DevOps; the panel opens it.
+    .replace(/(^|[\s(])#(\d{1,9})(?![\w-])/g, (_, before: string, id: string) => before + link(`#${id}`, `#${id}`))
   const restore = (value: string): string => value.replace(/\u0000(\d+)\u0000/g, (_, n: string) => restore(kept[Number(n)]))
   return restore(marks(text))
 }
@@ -52,7 +59,8 @@ const cells = (row: string) =>
     .split(/(?<!\\)\|/)
     .map((cell) => inline(cell.trim().replace(/\\\|/g, '|')))
 
-/** Headings, paragraphs, lists, tables, quotes, code, rules, marks and http(s) links. */
+/** Headings, paragraphs, lists, tables, quotes, code, rules, marks, http(s) links, work item
+ *  mentions (`href="#123"`) and pictures (`data-src`, never `src`). */
 export function markdownToHtml(markdown: string): string {
   const lines = markdown.replace(/\u0000/g, '').replace(/\r\n?/g, '\n').split('\n')
   const out: string[] = []
