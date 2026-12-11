@@ -32,7 +32,7 @@ function raw(id: number, fields: Record<string, unknown> = {}) {
 }
 
 /** Answers Azure DevOps routes per organization; `down` organizations fail with `status`. */
-function stubFetch(items: Record<string, number[]>, down: Record<string, number> = {}) {
+function stubFetch(items: Record<string, number[]>, down: Record<string, number> = {}, types = false) {
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input)
     const headers = new Headers(init?.headers)
@@ -63,6 +63,20 @@ function stubFetch(items: Record<string, number[]>, down: Record<string, number>
           { rel: 'Hyperlink', url: 'https://example.com/spec' }
         ]
       })
+    if (types && url.includes('/_apis/wit/workitemtypes'))
+      return json({
+        value: [
+          {
+            name: 'Task',
+            color: 'F2CB1D',
+            icon: { id: 'icon_clipboard', url: 'https://elsewhere.example/icon' },
+            states: [{ name: 'Active', color: '007acc', category: 'InProgress' }, { name: 'Odd', color: 'red' }],
+            fieldInstances: [{ referenceName: 'Custom.Customer_Number', name: 'Customer no.' }]
+          }
+        ]
+      })
+    if (types && url.includes('/_apis/wit/workitemicons/'))
+      return new Response('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>', { headers: { 'content-type': 'image/svg+xml' } })
     if (url.includes('/_apis/wit/wiql')) return json({ workItems: items[org].map((id) => ({ id })) })
     if (url.includes('/_apis/wit/workitemsbatch')) {
       const { ids } = JSON.parse(String(init?.body)) as { ids: number[] }
@@ -226,6 +240,28 @@ test('loads a work item with every field, its relations and comments, and adds a
   await assert.rejects(worker.request('comments.add', { connectionId: 'c1', id: 7, text: '  ' }), /empty/)
   await assert.rejects(worker.request('workItems.get', { connectionId: 'c1', id: 1.5 }), /Invalid work item id/)
   assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('draws items the way the project does: type colour and icon, state colour, field names', async () => {
+  // Another organization than the other tests: types are cached per organization and project.
+  const org = 'https://dev.azure.com/looks'
+  stubFetch({ [org]: [1, 2] }, {}, true)
+  const host = mockHost({ storage: { connections: [{ ...internal, organizationUrl: org }] }, secrets: { 'pat:c1': TOKEN } })
+  const worker = await mountWorker(main, { host })
+  const { results, icons } = await worker.request('workItems.list', {})
+  const [first] = results[0].items
+  assert.deepEqual([first.typeColor, first.stateColor, first.typeIcon], ['F2CB1D', '007acc', 'icon_clipboard-F2CB1D'])
+  assert.match(icons['icon_clipboard-F2CB1D'], /^data:image\/svg\+xml,%3Csvg/)
+  // One request per project and per icon; the icon comes from the organization, not from the URL in the answer.
+  assert.equal(calls.filter((c) => c.url.includes('/workitemtypes')).length, 1)
+  assert.deepEqual(calls.filter((c) => c.url.includes('workitemicons')).map((c) => c.url), [
+    `${org}/_apis/wit/workitemicons/icon_clipboard?color=F2CB1D&v=2&api-version=7.0`
+  ])
+  const detail = await worker.request('workItems.get', { connectionId: 'c1', id: 1 })
+  assert.ok(detail.item.fields.some((f) => f.label === 'Customer no.' && f.value === 'K-17'))
+  assert.equal(detail.item.related[0].typeIcon, 'icon_clipboard-F2CB1D')
+  assert.ok(detail.icons['icon_clipboard-F2CB1D'])
   await worker.deactivate()
 })
 

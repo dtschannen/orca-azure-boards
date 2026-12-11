@@ -7,6 +7,7 @@ import type {
   Connection,
   ConnectionResult,
   ConnectionView,
+  Icons,
   WorkItem,
   WorkItemDetail,
   WorkItemLink
@@ -75,6 +76,15 @@ type RawComment = {
   createdBy?: { displayName?: string }
   createdDate?: string
 }
+
+type RawType = {
+  name: string
+  color?: string
+  icon?: { id?: string }
+  states?: { name: string; color?: string }[]
+  fieldInstances?: { referenceName: string; name: string }[]
+}
+type TypeInfo = { color?: string; icon?: string; states: Record<string, string>; labels: Record<string, string> }
 
 function invalid(message: string): Error {
   return Object.assign(new Error(message), { code: 'invalid_params' })
@@ -340,18 +350,20 @@ async function failure(response: Response): Promise<Error> {
   return new Error(`Azure DevOps answered ${response.status}${detail}`)
 }
 
+const headers = (token: string, accept: string) => ({
+  Authorization: `Basic ${btoa(`:${token}`)}`,
+  Accept: accept,
+  'Content-Type': 'application/json',
+  // Answer 401 instead of redirecting to a sign-in page.
+  'X-TFS-FedAuthRedirect': 'Suppress'
+})
+
 async function ado<T>(base: string, token: string, path: string, body?: unknown): Promise<T> {
   let response: Response
   try {
     response = await fetch(`${base}/${path}`, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: {
-        Authorization: `Basic ${btoa(`:${token}`)}`,
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        // Answer 401 instead of redirecting to a sign-in page.
-        'X-TFS-FedAuthRedirect': 'Suppress'
-      },
+      headers: headers(token, 'application/json'),
       body: body === undefined ? undefined : JSON.stringify(body)
     })
   } catch (error) {
@@ -363,6 +375,88 @@ async function ado<T>(base: string, token: string, path: string, body?: unknown)
   if (!(response.headers.get('content-type') ?? '').includes('application/json'))
     throw new Error('Azure DevOps answered with a sign-in page: the token was not accepted.')
   return (await response.json()) as T
+}
+
+// shortcut: type colours and icons are kept until the worker restarts; a process change shows
+// after that. Add an expiry if people edit their process often.
+const typeCache = new Map<string, Promise<Map<string, TypeInfo>>>()
+const iconCache = new Map<string, Promise<string | undefined>>()
+const HEX = /^[0-9a-f]{6}$/i
+
+/** The project's work item types: colour, icon, state colours and field names. */
+function projectTypes(connection: Connection, token: string, project: string): Promise<Map<string, TypeInfo>> {
+  const key = `${connection.organizationUrl}/${project}`
+  let cached = typeCache.get(key)
+  if (!cached) {
+    cached = ado<{ value: RawType[] }>(
+      connection.organizationUrl,
+      token,
+      `${encodeURIComponent(project)}/_apis/wit/workitemtypes?${API}`
+    ).then(
+      (list) =>
+        new Map(
+          list.value.map((type) => [
+            type.name,
+            {
+              ...(HEX.test(type.color ?? '') ? { color: type.color } : {}),
+              ...(/^[\w-]+$/.test(type.icon?.id ?? '') ? { icon: type.icon?.id } : {}),
+              states: Object.fromEntries(
+                (type.states ?? []).filter((s) => HEX.test(s.color ?? '')).map((s) => [s.name, s.color as string])
+              ),
+              labels: Object.fromEntries((type.fieldInstances ?? []).map((f) => [f.referenceName, f.name]))
+            }
+          ])
+        ),
+      // Decoration only: the panel falls back to Azure DevOps' default colours.
+      () => {
+        typeCache.delete(key)
+        return new Map<string, TypeInfo>()
+      }
+    )
+    typeCache.set(key, cached)
+  }
+  return cached
+}
+
+/** A type icon as a data URL. The address is built here, so the token only goes to the organization. */
+function iconUrl(connection: Connection, token: string, icon: string, color: string): Promise<string | undefined> {
+  const url = `${connection.organizationUrl}/_apis/wit/workitemicons/${icon}?color=${color}&v=2&${API}`
+  let cached = iconCache.get(url)
+  if (!cached) {
+    cached = fetch(url, { headers: headers(token, 'image/svg+xml') })
+      .then(async (response) => {
+        const svg = response.ok && (response.headers.get('content-type') ?? '').includes('svg') ? await response.text() : ''
+        return svg.length < 20000 && /<svg[\s>]/.test(svg) ? `data:image/svg+xml,${encodeURIComponent(svg)}` : undefined
+      })
+      .catch(() => undefined)
+    iconCache.set(url, cached)
+  }
+  return cached
+}
+
+/** Sets each item's type colour, icon and state colour; answers the icons they point to. */
+async function decorate(connection: Connection, token: string, items: WorkItem[]): Promise<Icons> {
+  const icons: Icons = {}
+  const projects = new Map<string, Map<string, TypeInfo>>()
+  await Promise.all(
+    [...new Set(items.map((item) => item.project))].map(async (project) =>
+      projects.set(project, await projectTypes(connection, token, project))
+    )
+  )
+  await Promise.all(
+    items.map(async (item) => {
+      const info = projects.get(item.project)?.get(item.type)
+      if (!info) return
+      if (info.states[item.state]) item.stateColor = info.states[item.state]
+      if (!info.color) return
+      item.typeColor = info.color
+      const svg = info.icon && (await iconUrl(connection, token, info.icon, info.color))
+      if (!svg) return
+      item.typeIcon = `${info.icon}-${info.color}`
+      icons[item.typeIcon] = svg
+    })
+  )
+  return icons
 }
 
 const displayName = (value: unknown) =>
@@ -405,13 +499,13 @@ export function formatDate(iso: string, locale?: string): string {
 }
 
 /** Every field the header does not show: long text as Markdown sections, the rest as values. */
-function fieldsOf(raw: RawItem): Pick<WorkItemDetail, 'fields' | 'sections'> {
+function fieldsOf(raw: RawItem, labels: Record<string, string> = {}): Pick<WorkItemDetail, 'fields' | 'sections'> {
   const rank = (ref: string) => ORDER.indexOf(ref) + 1 || ORDER.length + 1
   const fields: WorkItemDetail['fields'] = []
   const sections: WorkItemDetail['sections'] = []
   for (const [ref, value] of Object.entries(raw.fields).sort(([a], [b]) => rank(a) - rank(b))) {
     if (HIDDEN.test(ref)) continue
-    const label = fieldLabel(ref)
+    const label = labels[ref] ?? fieldLabel(ref)
     if (typeof value === 'number' || typeof value === 'boolean') fields.push({ label, value: String(value) })
     else if (typeof value !== 'string') {
       if (displayName(value)) fields.push({ label, value: displayName(value) })
@@ -552,6 +646,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('workItems.list', async ({ connectionId }) => {
+    const icons: Icons = {}
     const linked = await links()
     const chosen = (await connections()).filter((c) => !connectionId || c.id === connectionId)
     const results = await Promise.all(
@@ -559,6 +654,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         try {
           const pat = await token(connection)
           const items = await fetchItems(connection, pat, await queryIds(connection, pat, TOP))
+          Object.assign(icons, await decorate(connection, pat, items))
           for (const item of items) {
             const link = linked.find((l) => l.connectionId === connection.id && l.workItemId === item.id)
             if (link) item.workspaceId = link.workspaceId
@@ -569,7 +665,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       })
     )
-    return { results }
+    return { results, icons }
   })
 
   orca.panels.handle('workItems.get', async ({ connectionId, id }) => {
@@ -584,7 +680,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (workItem) relatedNames.set(Number(workItem[1]), relation.attributes?.name ?? 'Related')
       else artifacts.push(linkOf(connection.organizationUrl, item.project, relation))
     }
-    const [related, discussion, linked] = await Promise.all([
+    const [related, discussion, linked, types] = await Promise.all([
       fetchItems(connection, pat, [...relatedNames.keys()].slice(0, BATCH)),
       // The item is still worth showing when its discussion cannot be read.
       ado<{ totalCount?: number; comments?: RawComment[] }>(
@@ -595,8 +691,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         (list) => ({ comments: (list.comments ?? []).map(toComment), commentCount: list.totalCount ?? list.comments?.length ?? 0 }),
         (error: Error) => ({ comments: [], commentCount: 0, commentsError: error.message })
       ),
-      links()
+      links(),
+      projectTypes(connection, pat, item.project)
     ])
+    const icons = await decorate(connection, pat, [item, ...related])
     const link = linked.find((l) => l.connectionId === connectionId && l.workItemId === item.id)
     const tags = raw.fields['System.Tags']
     return {
@@ -605,17 +703,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         ...(link ? { workspaceId: link.workspaceId } : {}),
         reason: displayName(raw.fields['System.Reason']),
         tags: typeof tags === 'string' ? tags.split(';').map((t) => t.trim()).filter(Boolean) : [],
-        ...fieldsOf(raw),
-        related: related.map((r) => ({
-          relation: relatedNames.get(r.id) ?? 'Related',
-          id: r.id,
-          title: r.title,
-          type: r.type,
-          state: r.state
+        ...fieldsOf(raw, types.get(item.type)?.labels),
+        related: related.map(({ id, title, type, state, typeColor, typeIcon, stateColor }) => ({
+          relation: relatedNames.get(id) ?? 'Related',
+          id,
+          title,
+          type,
+          state,
+          ...(typeColor ? { typeColor } : {}),
+          ...(typeIcon ? { typeIcon } : {}),
+          ...(stateColor ? { stateColor } : {})
         })),
         links: artifacts,
         ...discussion
-      }
+      },
+      icons
     }
   })
 
