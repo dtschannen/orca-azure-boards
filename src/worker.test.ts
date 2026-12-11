@@ -71,7 +71,7 @@ function stubFetch(items: Record<string, number[]>, down: Record<string, number>
             name: 'Task',
             color: 'F2CB1D',
             icon: { id: 'icon_clipboard', url: 'https://elsewhere.example/icon' },
-            states: [{ name: 'Active', color: '007acc', category: 'InProgress' }, { name: 'Odd', color: 'red' }],
+            states: [{ name: 'Active', color: '007acc', category: 'InProgress' }, { name: 'Odd', color: 'red' }, { name: 'Parked', color: '339933', category: 'Completed' }],
             fieldInstances: [{ referenceName: 'Custom.Customer_Number', name: 'Customer no.' }]
           }
         ]
@@ -88,7 +88,7 @@ function stubFetch(items: Record<string, number[]>, down: Record<string, number>
     if (url.includes('/_apis/wit/wiql')) return json({ workItems: items[org].map((id) => ({ id })) })
     if (url.includes('/_apis/wit/workitemsbatch')) {
       const { ids } = JSON.parse(String(init?.body)) as { ids: number[] }
-      return json({ value: ids.map((id) => raw(id)) })
+      return json({ value: ids.map((id) => raw(id, id === 77 ? { 'System.State': 'Parked' } : {})) })
     }
     return json({}, 404)
   }) as typeof fetch
@@ -262,11 +262,13 @@ test('loads a work item with every field, its relations and comments, and adds a
 test('draws items the way the project does: type colour and icon, state colour, field names', async () => {
   // Another organization than the other tests: types are cached per organization and project.
   const org = 'https://dev.azure.com/looks'
-  stubFetch({ [org]: [1, 2] }, {}, true)
-  const host = mockHost({ storage: { connections: [{ ...internal, organizationUrl: org }] }, secrets: { 'pat:c1': TOKEN } })
+  stubFetch({ [org]: [1, 2, 77] }, {}, true)
+  const host = mockHost({ storage: { connections: [{ ...internal, organizationUrl: org }, { ...client, organizationUrl: org, savedQueryId: 'q-1' }] }, secrets: { 'pat:c1': TOKEN, 'pat:c2': TOKEN } })
   const worker = await mountWorker(main, { host })
   const { results, icons } = await worker.request('workItems.list', {})
   const [first] = results[0].items
+  // "Parked" is a finished state in this project: not in "assigned to me", but a saved query keeps it.
+  assert.deepEqual(results.map((r) => r.items.map((i) => i.id)), [[1, 2], [1, 2, 77]])
   assert.deepEqual([first.typeColor, first.stateColor, first.typeIcon], ['F2CB1D', '007acc', 'icon_clipboard-F2CB1D'])
   assert.match(icons['icon_clipboard-F2CB1D'], /^data:image\/svg\+xml,%3Csvg/)
   // One request per project and per icon; the icon comes from the organization, not from the URL in the answer.

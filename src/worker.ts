@@ -82,10 +82,10 @@ type RawType = {
   name: string
   color?: string
   icon?: { id?: string }
-  states?: { name: string; color?: string }[]
+  states?: { name: string; color?: string; category?: string }[]
   fieldInstances?: { referenceName: string; name: string }[]
 }
-type TypeInfo = { color?: string; icon?: string; states: Record<string, string>; labels: Record<string, string> }
+type TypeInfo = { color?: string; icon?: string; states: Record<string, string>; closed: string[]; labels: Record<string, string> }
 
 function invalid(message: string): Error {
   return Object.assign(new Error(message), { code: 'invalid_params' })
@@ -408,6 +408,8 @@ function projectTypes(connection: Connection, token: string, project: string): P
               states: Object.fromEntries(
                 (type.states ?? []).filter((s) => HEX.test(s.color ?? '')).map((s) => [s.name, s.color as string])
               ),
+              // "Done", "Inactive", "Erledigt": the project says which of its states mean finished.
+              closed: (type.states ?? []).filter((s) => s.category === 'Completed' || s.category === 'Removed').map((s) => s.name),
               labels: Object.fromEntries((type.fieldInstances ?? []).map((f) => [f.referenceName, f.name]))
             }
           ])
@@ -713,7 +715,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       chosen.map(async (connection): Promise<ConnectionResult> => {
         try {
           const pat = await token(connection)
-          const items = await fetchItems(connection, pat, await queryIds(connection, pat, TOP))
+          const fetched = await fetchItems(connection, pat, await queryIds(connection, pat, TOP))
+          // "Assigned to me" shows open work, as Azure DevOps does; a saved query shows what it returns.
+          const open = await Promise.all(
+            fetched.map(async (item) => !(await projectTypes(connection, pat, item.project)).get(item.type)?.closed.includes(item.state))
+          )
+          const items = connection.savedQueryId ? fetched : fetched.filter((_, index) => open[index])
           Object.assign(icons, await decorate(connection, pat, items))
           for (const item of items) {
             const link = linked.find((l) => l.connectionId === connection.id && l.workItemId === item.id)
