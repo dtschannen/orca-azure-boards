@@ -2,7 +2,7 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { Connection } from './protocol'
 import * as main from './worker'
-import { formatDate, htmlToMarkdown, linkOf, normalizeOrganizationUrl, workItemPrompt, workspaceName } from './worker'
+import { formatDate, htmlToMarkdown, linkOf, normalizeOrganizationUrl, organizationPath, workItemPrompt, workspaceName } from './worker'
 
 const TOKEN = 'test-pat-not-real'
 const internal: Connection = { id: 'c1', name: 'Internal', organizationUrl: 'https://dev.azure.com/contoso' }
@@ -46,6 +46,7 @@ function stubFetch(items: Record<string, number[]>, down: Record<string, number>
       return json({ totalCount: 1, comments: [{ id: 8, text: '<div>Looks <b>good</b></div>', createdBy: { displayName: 'Sam' }, createdDate: '2026-12-01T00:00:00Z' }] })
     }
     const single = /\/_apis\/wit\/workitems\/(\d+)\?/.exec(url)
+    if (single?.[1] === '404') return json({ message: 'TF401232' }, 404)
     if (single)
       return json({
         ...raw(Number(single[1]), {
@@ -77,6 +78,12 @@ function stubFetch(items: Record<string, number[]>, down: Record<string, number>
       })
     if (types && url.includes('/_apis/wit/workitemicons/'))
       return new Response('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>', { headers: { 'content-type': 'image/svg+xml' } })
+    if (url.includes('/_apis/wit/attachments/'))
+      return url.includes('big')
+        ? new Response(new Uint8Array(800_000), { headers: { 'content-type': 'image/png' } })
+        : url.includes('html')
+          ? new Response('<html>', { headers: { 'content-type': 'text/html' } })
+          : new Response(new Uint8Array([137, 80, 78, 71]), { headers: { 'content-type': 'image/png' } })
     if (url.includes('/_apis/wit/wiql')) return json({ workItems: items[org].map((id) => ({ id })) })
     if (url.includes('/_apis/wit/workitemsbatch')) {
       const { ids } = JSON.parse(String(init?.body)) as { ids: number[] }
@@ -239,6 +246,7 @@ test('loads a work item with every field, its relations and comments, and adds a
   assert.deepEqual(comment, { id: 9, author: 'Dana', date: '2026-12-02T00:00:00Z', markdown: 'Hi <there>\n\nline 2' })
   await assert.rejects(worker.request('comments.add', { connectionId: 'c1', id: 7, text: '  ' }), /empty/)
   await assert.rejects(worker.request('workItems.get', { connectionId: 'c1', id: 1.5 }), /Invalid work item id/)
+  await assert.rejects(worker.request('workItems.get', { connectionId: 'c1', id: 404 }), /Work item 404 was not found in Internal/)
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
@@ -265,6 +273,41 @@ test('draws items the way the project does: type colour and icon, state colour, 
   await worker.deactivate()
 })
 
+test('fetches pictures only from the organization, as data URLs', async () => {
+  stubFetch({ [internal.organizationUrl]: [1] })
+  const host = mockHost({ storage: { connections: [internal] }, secrets: { 'pat:c1': TOKEN } })
+  const worker = await mountWorker(main, { host })
+  const id = '0a1b2c3d-0000-4000-8000-00000000abcd'
+  const get = (url: string) => worker.request('image.get', { connectionId: 'c1', url })
+  assert.deepEqual(await get(`https://dev.azure.com/contoso/_apis/wit/attachments/${id}?fileName=a.png`), { src: 'data:image/png;base64,iVBORw==' })
+  // The other spelling of the same organization is fetched from the connection's address.
+  assert.ok((await get(`https://contoso.visualstudio.com/Web/_apis/wit/attachments/${id}`)).src)
+  assert.deepEqual(calls.map((c) => c.url), [
+    `https://dev.azure.com/contoso/_apis/wit/attachments/${id}?fileName=a.png`,
+    `https://dev.azure.com/contoso/Web/_apis/wit/attachments/${id}`
+  ])
+  assert.ok(calls.every((c) => c.auth === `Basic ${btoa(`:${TOKEN}`)}`))
+  // Not a picture, too large: nothing. Another host, organization or route: not even asked.
+  assert.deepEqual(await get(`https://dev.azure.com/contoso/_apis/wit/attachments/${id}?fileName=html`), {})
+  assert.deepEqual(await get(`https://dev.azure.com/contoso/_apis/wit/attachments/${id}?fileName=big`), {})
+  const before = calls.length
+  for (const url of [
+    `https://evil.example/_apis/wit/attachments/${id}`,
+    `https://dev.azure.com/other/_apis/wit/attachments/${id}`,
+    `https://dev.azure.com/contoso/_apis/wit/workitems/1`,
+    `https://dev.azure.com/contoso/_apis/wit/attachments/${id}/../../../_apis/projects`,
+    `https://dev.azure.com.evil.example/contoso/_apis/wit/attachments/${id}`,
+    `http://dev.azure.com/contoso/_apis/wit/attachments/${id}`,
+    'not a url'
+  ])
+    assert.deepEqual(await get(url), {}, url)
+  assert.equal(calls.length, before)
+  assert.equal(organizationPath('https://contoso.visualstudio.com', 'https://dev.azure.com/Contoso/_apis/GraphProfile/MemberAvatars/aad.Zm9v'), '_apis/GraphProfile/MemberAvatars/aad.Zm9v')
+  assert.equal(organizationPath('https://tfs.example.com/tfs/Default', `https://tfs.example.com/tfs/Default/P/_apis/wit/attachments/${id}`), `P/_apis/wit/attachments/${id}`)
+  assert.equal(organizationPath('https://tfs.example.com/tfs/Default', `https://tfs.example.com/tfs/Other/_apis/wit/attachments/${id}`), undefined)
+  await worker.deactivate()
+})
+
 test('helpers: URL, HTML to Markdown, names, links, prompt fence', () => {
   assert.equal(normalizeOrganizationUrl(' https://tfs.example.com/tfs/Default// '), 'https://tfs.example.com/tfs/Default')
   assert.equal(
@@ -273,6 +316,10 @@ test('helpers: URL, HTML to Markdown, names, links, prompt fence', () => {
         '<p>See <a href="https://example.com/a?b=1&amp;c=2">docs</a><img src="x.png" alt="shot"></p><h2>More</h2><pre>a\n  b</pre>'
     ),
     'Fix & ship  \nnow\n\n**Steps**\n\n1. One\n2. Two\n    - Sub `x`\n\nSee [docs](<https://example.com/a?b=1&c=2>)*[image: shot]*\n\n##### More\n\n```\na\n  b\n```'
+  )
+  assert.equal(
+    htmlToMarkdown('<a href="https://o.example/full"><img alt="a [b]|c" src="https://o.example/_apis/wit/attachments/1?fileName=x.png&amp;a=1"></a>'),
+    '[![a  b  c](<https://o.example/_apis/wit/attachments/1?fileName=x.png&a=1>)](<https://o.example/full>)'
   )
   assert.equal(
     htmlToMarkdown('<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>a|b</td></tr></table>'),

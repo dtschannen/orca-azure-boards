@@ -68,12 +68,13 @@ type RawItem = {
   relations?: Relation[]
   multilineFieldsFormat?: Record<string, string>
 }
+type Identity = { displayName?: string; imageUrl?: string; _links?: { avatar?: { href?: string } } }
 type RawComment = {
   id?: number
   commentId?: number
   text?: string
   format?: string
-  createdBy?: { displayName?: string }
+  createdBy?: Identity
   createdDate?: string
 }
 
@@ -128,7 +129,7 @@ const MARKER_SPACE = '\u0003' // the space after a list marker
 /**
  * Markdown from Azure DevOps rich-text HTML, for Orca's Markdown component and the agent prompt.
  * shortcut: text is not escaped, so a literal `*` or `#` in it can read as Markdown; escape it if
- * that shows up in real items. Images become a note: panels cannot load Azure DevOps attachments.
+ * that shows up in real items.
  */
 export function htmlToMarkdown(html: string): string {
   // Markdown-format fields and plain text have no tags.
@@ -166,8 +167,10 @@ export function htmlToMarkdown(html: string): string {
     if (tag === 'br') out.push(pre ? '\n' : table ? ' ' : lists.length ? LIST_BR : BR)
     else if (tag === 'hr') out.push('\n\n---\n\n')
     else if (tag === 'img') {
-      const alt = attribute(match[3], 'alt')
-      out.push(`*[image${alt ? `: ${alt}` : ''}]*`)
+      const alt = (attribute(match[3], 'alt') ?? '').replace(/[[\]|\n]/g, ' ').trim()
+      const src = decodeEntities(attribute(match[3], 'src') ?? '')
+      // The panel asks the worker for pictures with a web address; anything else stays a note.
+      out.push(/^https?:\/\/[^\s<>]+$/.test(src) ? `![${alt}](<${src}>)` : `*[image${alt ? `: ${alt}` : ''}]*`)
     } else if (/^(p|div|blockquote|section|article)$/.test(tag)) block()
     else if (/^h[1-6]$/.test(tag)) {
       block()
@@ -249,8 +252,8 @@ function textToHtml(text: string): string {
     .join('')
 }
 
-/** Orca refuses a render that holds a text over 16 KiB. */
-function clip(text: string, bytes = 15000): string {
+/** Keeps one text small enough for the agent prompt, and an answer under Orca's 1 MiB. */
+function clip(text: string, bytes: number): string {
   const size = (value: string) => new TextEncoder().encode(value).length
   if (size(text) <= bytes) return text
   let cut = text.slice(0, bytes)
@@ -430,6 +433,8 @@ function iconUrl(connection: Connection, token: string, icon: string, color: str
       })
       .catch(() => undefined)
     iconCache.set(url, cached)
+    // A failed request is asked again next time.
+    void cached.then((svg) => svg ?? iconCache.delete(url))
   }
   return cached
 }
@@ -460,7 +465,48 @@ async function decorate(connection: Connection, token: string, items: WorkItem[]
 }
 
 const displayName = (value: unknown) =>
-  typeof value === 'string' ? value : ((value as { displayName?: string } | null | undefined)?.displayName ?? '')
+  typeof value === 'string' ? value : ((value as Identity | null | undefined)?.displayName ?? '')
+
+function avatarOf(value: unknown): string | undefined {
+  const identity = value as Identity | null | undefined
+  const url = identity?._links?.avatar?.href ?? identity?.imageUrl
+  return typeof url === 'string' && /^https:\/\//.test(url) ? url : undefined
+}
+
+const IMAGE_BYTES = 700_000 // as base64 in a 1 MiB answer
+const IMAGE_PATH = /^(?:[^/?#]+\/)?_apis\/(?:wit\/attachments\/[0-9a-f-]{36}|GraphProfile\/MemberAvatars\/[\w.%-]+)(?:\?[^#]*)?$/i
+
+/**
+ * `url` as a path inside the connection's organization, when it is one of its attachments or
+ * member pictures. Azure DevOps writes an organization as dev.azure.com/<org> or
+ * <org>.visualstudio.com; both are re-rooted on the connection's URL, so the token is only ever
+ * sent there.
+ */
+export function organizationPath(organizationUrl: string, url: string): string | undefined {
+  let target: URL
+  try {
+    target = new URL(url)
+  } catch {
+    return undefined
+  }
+  const base = new URL(organizationUrl)
+  const lower = (value: string) => value.toLowerCase()
+  const org = /\.visualstudio\.com$/i.test(base.host)
+    ? lower(base.host.split('.')[0])
+    : lower(base.host) === 'dev.azure.com'
+      ? lower(base.pathname.split('/')[1] ?? '')
+      : ''
+  const path = target.pathname
+  let rest: string | undefined
+  if (lower(target.origin) === lower(base.origin) && lower(path + '/').startsWith(lower(base.pathname.replace(/\/$/, '') + '/')))
+    rest = path.slice(base.pathname.replace(/\/$/, '').length + 1)
+  else if (org && target.protocol === 'https:' && lower(target.host) === `${org}.visualstudio.com`) rest = path.slice(1)
+  else if (org && target.protocol === 'https:' && lower(target.host) === 'dev.azure.com' && lower(path).startsWith(`/${org}/`))
+    rest = path.slice(org.length + 2)
+  if (rest === undefined || target.username || target.password) return undefined
+  rest += target.search
+  return IMAGE_PATH.test(rest) ? rest : undefined
+}
 
 function toWorkItem(connection: Connection, raw: RawItem): WorkItem {
   const text = (key: string) => {
@@ -475,6 +521,7 @@ function toWorkItem(connection: Connection, raw: RawItem): WorkItem {
     type: text('System.WorkItemType'),
     state: text('System.State'),
     assignedTo: displayName(raw.fields['System.AssignedTo']),
+    ...(avatarOf(raw.fields['System.AssignedTo']) ? { assignedToAvatar: avatarOf(raw.fields['System.AssignedTo']) } : {}),
     project,
     areaPath: text('System.AreaPath'),
     iterationPath: text('System.IterationPath'),
@@ -499,7 +546,7 @@ export function formatDate(iso: string, locale?: string): string {
 }
 
 /** Every field the header does not show: long text as Markdown sections, the rest as values. */
-function fieldsOf(raw: RawItem, labels: Record<string, string> = {}): Pick<WorkItemDetail, 'fields' | 'sections'> {
+function fieldsOf(raw: RawItem, labels: Record<string, string> = {}, bytes = 200_000): Pick<WorkItemDetail, 'fields' | 'sections'> {
   const rank = (ref: string) => ORDER.indexOf(ref) + 1 || ORDER.length + 1
   const fields: WorkItemDetail['fields'] = []
   const sections: WorkItemDetail['sections'] = []
@@ -512,7 +559,7 @@ function fieldsOf(raw: RawItem, labels: Record<string, string> = {}): Pick<WorkI
     } else if (RICH.includes(ref) || /<[a-z][^>]*>/i.test(value) || value.length > 200 || value.includes('\n')) {
       const markdown =
         raw.multilineFieldsFormat?.[ref]?.toLowerCase() === 'markdown' ? value.trim() : htmlToMarkdown(value)
-      if (markdown) sections.push({ title: label, markdown: clip(markdown) })
+      if (markdown) sections.push({ title: label, markdown: clip(markdown, bytes) })
     } else if (value) {
       fields.push({ label, value: /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value) ? formatDate(value) : value })
     }
@@ -523,8 +570,9 @@ function fieldsOf(raw: RawItem, labels: Record<string, string> = {}): Pick<WorkI
 const toComment = (raw: RawComment): Comment => ({
   id: raw.id ?? raw.commentId ?? 0,
   author: raw.createdBy?.displayName ?? 'Someone',
+  ...(avatarOf(raw.createdBy) ? { avatar: avatarOf(raw.createdBy) } : {}),
   date: raw.createdDate ?? '',
-  markdown: clip(raw.format === 'markdown' ? (raw.text ?? '').trim() : htmlToMarkdown(raw.text ?? ''), 6000)
+  markdown: clip(raw.format === 'markdown' ? (raw.text ?? '').trim() : htmlToMarkdown(raw.text ?? ''), 12_000)
 })
 
 const commentsPath = (item: WorkItem) =>
@@ -546,8 +594,15 @@ async function fetchItems(connection: Connection, token: string, ids: number[]):
 }
 
 /** One work item with every field and its relations. */
-function fetchItem(connection: Connection, token: string, id: number): Promise<RawItem> {
-  return ado<RawItem>(connection.organizationUrl, token, `_apis/wit/workitems/${itemId(id)}?$expand=relations&${API}`)
+async function fetchItem(connection: Connection, token: string, id: number): Promise<RawItem> {
+  try {
+    return await ado<RawItem>(connection.organizationUrl, token, `_apis/wit/workitems/${itemId(id)}?$expand=relations&${API}`)
+  } catch (error) {
+    // The general 404 text is about the connection; here the address is known to be right.
+    if (/\(404\)/.test((error as Error).message))
+      throw new Error(`Work item ${id} was not found in ${connection.name}, or this token cannot see it.`)
+    throw error
+  }
 }
 
 type QueryResult = {
@@ -744,6 +799,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  orca.panels.handle('image.get', async ({ connectionId, url }) => {
+    const connection = await find(connectionId)
+    const path = organizationPath(connection.organizationUrl, url)
+    if (!path) return {}
+    try {
+      const response = await fetch(`${connection.organizationUrl}/${path}`, { headers: headers(await token(connection), 'image/*') })
+      const type = /^image\/(png|jpeg|gif|webp|bmp)\b/i.exec(response.headers.get('content-type') ?? '')?.[0]
+      if (!response.ok || !type) return {}
+      const bytes = new Uint8Array(await response.arrayBuffer())
+      if (bytes.length > IMAGE_BYTES) return {}
+      let binary = ''
+      for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+      return { src: `data:${type.toLowerCase()};base64,${btoa(binary)}` }
+    } catch {
+      return {}
+    }
+  })
+
   orca.panels.handle('start.options', async ({ connectionId, project }) => {
     const [{ projects }, map, agent] = await Promise.all([
       orca.host.call('project.list'),
@@ -773,7 +846,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...(project.hostId ? { hostId: project.hostId } : {}),
       name: workspaceName(item.id, item.title),
       agent: typeof agent === 'string' && agent.trim() ? agent.trim() : 'claude',
-      prompt: workItemPrompt(item, fieldsOf(raw).sections)
+      prompt: workItemPrompt(item, fieldsOf(raw, {}, 15_000).sections)
     })
     const map = ((await orca.storage.get(PROJECT_MAP)) as Record<string, string> | null) ?? {}
     await orca.storage.set(PROJECT_MAP, { ...map, [`${connectionId}/${item.project}`]: projectId })

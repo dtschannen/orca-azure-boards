@@ -28,6 +28,8 @@ export type WorkItem = Look & {
   type: string
   state: string
   assignedTo: string
+  /** Address of the person's picture in the organization; the panel loads it with `image.get`. */
+  assignedToAvatar?: string
   project: string
   areaPath: string
   iterationPath: string
@@ -38,7 +40,7 @@ export type WorkItem = Look & {
   workspaceId?: string
 }
 
-export type Comment = { id: number; author: string; date: string; markdown: string }
+export type Comment = { id: number; author: string; avatar?: string; date: string; markdown: string }
 
 /** A pull request, commit, branch, build, hyperlink or attachment on a work item. */
 export type WorkItemLink = { label: string; text: string; url?: string }
@@ -106,6 +108,10 @@ declare module 'orca' {
       input: { connectionId: string; id: number; text: string }
       output: { comment: Comment }
     }
+    /** An attachment picture or a person's picture from the connection's organization, as a
+     *  `data:` URL: the panel has no network. Empty when it is not a picture, too large, or not
+     *  the organization's. */
+    'image.get': { input: { connectionId: string; url: string }; output: { src?: string } }
     /** Orca projects to start a workspace in, the one used last for this Azure DevOps project,
      *  and the agent from Settings. */
     'start.options': {
