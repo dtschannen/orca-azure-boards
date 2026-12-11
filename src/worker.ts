@@ -2,7 +2,15 @@
 // Azure DevOps REST API. Panels have no network and never see a token. A save restarts the
 // worker, so everything that must last is in orca.storage or orca.secrets.
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { Connection, ConnectionResult, ConnectionView, WorkItem } from './protocol'
+import type {
+  Comment,
+  Connection,
+  ConnectionResult,
+  ConnectionView,
+  WorkItem,
+  WorkItemDetail,
+  WorkItemLink
+} from './protocol'
 
 const CONNECTIONS = 'connections'
 /** `${connectionId}/${azureDevOpsProject}` -> Orca project id chosen last. */
@@ -13,10 +21,10 @@ const tokenKey = (id: string) => `pat:${id}`
 
 // 7.0 is served by dev.azure.com and Azure DevOps Server 2022 and later.
 const API = 'api-version=7.0'
+const COMMENTS_API = 'api-version=7.0-preview.3'
 const TOP = 400
 const BATCH = 200 // workitemsbatch takes at most 200 ids
-const MAX_DESCRIPTION = 8000
-const FIELDS = [
+const LIST_FIELDS = [
   'System.Id',
   'System.Title',
   'System.WorkItemType',
@@ -25,17 +33,56 @@ const FIELDS = [
   'System.TeamProject',
   'System.AreaPath',
   'System.IterationPath',
-  'System.ChangedDate',
-  'System.Description',
-  'Microsoft.VSTS.TCM.ReproSteps'
+  'System.ChangedDate'
 ]
 const MY_ITEMS =
   "SELECT [System.Id] FROM WorkItems WHERE [System.AssignedTo] = @Me AND [System.State] NOT IN ('Closed', 'Removed') ORDER BY [System.ChangedDate] DESC"
 
+/** Long text fields, shown as sections even when short. */
+const RICH = [
+  'System.Description',
+  'Microsoft.VSTS.TCM.ReproSteps',
+  'Microsoft.VSTS.Common.AcceptanceCriteria',
+  'Microsoft.VSTS.TCM.SystemInfo'
+]
+/** Shown first, in this order; every other field follows as Azure DevOps answers it. */
+const ORDER = [
+  ...RICH,
+  'Microsoft.VSTS.Common.Priority',
+  'Microsoft.VSTS.Common.Severity',
+  'System.CreatedDate',
+  'System.CreatedBy',
+  'System.ChangedDate',
+  'System.ChangedBy'
+]
+/** Fields the detail header already shows, and bookkeeping nobody reads. */
+const HIDDEN =
+  /^(?:System\.(?:Id|Title|WorkItemType|State|Reason|Tags|TeamProject|AssignedTo|AreaPath|IterationPath|Rev|Authorized\w+|RevisedDate|Watermark|PersonId|AreaId|IterationId|NodeName|AreaLevel\d+|IterationLevel\d+|CommentCount|History|BoardColumnDone|Parent|\w+LinkCount|AttachedFileCount)|Microsoft\.VSTS\.Common\.(?:StackRank|BacklogPriority|StateChangeDate))$|^WEF_/
+
 type Link = { connectionId: string; workItemId: number; workspaceId: string }
+type Relation = { rel: string; url: string; attributes?: { name?: string; comment?: string } }
+type RawItem = {
+  id: number
+  fields: Record<string, unknown>
+  relations?: Relation[]
+  multilineFieldsFormat?: Record<string, string>
+}
+type RawComment = {
+  id?: number
+  commentId?: number
+  text?: string
+  format?: string
+  createdBy?: { displayName?: string }
+  createdDate?: string
+}
 
 function invalid(message: string): Error {
   return Object.assign(new Error(message), { code: 'invalid_params' })
+}
+
+function itemId(id: number): number {
+  if (!Number.isInteger(id) || id < 1) throw invalid('Invalid work item id.')
+  return id
 }
 
 /** An https URL without trailing slashes; Azure DevOps Server collections keep their path. */
@@ -52,23 +99,153 @@ export function normalizeOrganizationUrl(value: string): string {
   return `${url.origin}${url.pathname.replace(/\/+$/, '')}`
 }
 
-/** Plain text from Azure DevOps rich-text HTML. */
-export function htmlToText(html: string): string {
-  const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
-  return html
-    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
-    .replace(/<li[^>]*>/gi, '- ')
-    .replace(/<[^>]*>/g, '')
-    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, code: string) => {
-      if (code[0] !== '#') return named[code.toLowerCase()] ?? whole
-      const n = code[1] === 'x' || code[1] === 'X' ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10)
-      return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : whole
-    })
-    .replace(/[ \t]+\n/g, '\n')
+const NAMED: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
+
+function decodeEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, code: string) => {
+    if (code[0] !== '#') return NAMED[code.toLowerCase()] ?? whole
+    const n = /^#x/i.test(code) ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10)
+    return n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : whole
+  })
+}
+
+const MARKS: Record<string, string> = { b: '**', strong: '**', i: '*', em: '*', code: '`', s: '~~', del: '~~' }
+// Placeholders, replaced once the whole text is known.
+const BR = '\u0001' // <br> outside a list
+const LIST_BR = '\u0002' // a break inside a list item
+const MARKER_SPACE = '\u0003' // the space after a list marker
+
+/**
+ * Markdown from Azure DevOps rich-text HTML, for Orca's Markdown component and the agent prompt.
+ * shortcut: text is not escaped, so a literal `*` or `#` in it can read as Markdown; escape it if
+ * that shows up in real items. Images become a note: panels cannot load Azure DevOps attachments.
+ */
+export function htmlToMarkdown(html: string): string {
+  // Markdown-format fields and plain text have no tags.
+  if (!/<\/?[a-z][^>]*>/i.test(html)) return decodeEntities(html).trim()
+  const source = html.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, '').replace(/<!--[\s\S]*?-->/g, '')
+  const out: string[] = []
+  const open: { tag: string; at: number; href?: string }[] = []
+  const lists: { ordered: boolean; n: number }[] = []
+  let pre = 0
+  let table = 0
+  let firstRow = false
+  let cells = 0
+  const text = (raw: string) => {
+    const value = decodeEntities(pre ? raw : raw.replace(/\s+/g, ' '))
+    out.push(table ? value.replace(/\|/g, '\\|') : value)
+  }
+  // A paragraph break would end a list item or a table row: use a line break or a space there.
+  const block = () => out.push(table ? ' ' : lists.length ? LIST_BR : '\n\n')
+  /** Takes back what was written since `tag` opened, or null for a stray closing tag. */
+  const close = (tag: string) => {
+    const index = open.map((o) => o.tag).lastIndexOf(tag)
+    if (index < 0) return null
+    const [entry] = open.splice(index)
+    return { inner: out.splice(entry.at).join(''), href: entry.href }
+  }
+  const attribute = (attributes: string, name: string) =>
+    new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`, 'i').exec(attributes)?.[1]
+
+  let position = 0
+  for (const match of source.matchAll(/<(\/?)([a-z][a-z0-9]*)\b([^>]*)>/gi)) {
+    text(source.slice(position, match.index))
+    position = match.index + match[0].length
+    const closing = match[1] === '/'
+    const tag = match[2].toLowerCase()
+    if (tag === 'br') out.push(pre ? '\n' : table ? ' ' : lists.length ? LIST_BR : BR)
+    else if (tag === 'hr') out.push('\n\n---\n\n')
+    else if (tag === 'img') {
+      const alt = attribute(match[3], 'alt')
+      out.push(`*[image${alt ? `: ${alt}` : ''}]*`)
+    } else if (/^(p|div|blockquote|section|article)$/.test(tag)) block()
+    else if (/^h[1-6]$/.test(tag)) {
+      block()
+      // Field titles are level 3 in the panel; headings inside start one below.
+      if (!closing && !table && !lists.length) out.push(`${'#'.repeat(Math.min(Number(tag[1]) + 3, 6))} `)
+    } else if (tag === 'ul' || tag === 'ol') {
+      if (closing) lists.pop()
+      else lists.push({ ordered: tag === 'ol', n: 0 })
+      if (lists.length === (closing ? 0 : 1)) out.push('\n\n')
+    } else if (tag === 'li') {
+      if (closing) continue
+      const list = lists[lists.length - 1]
+      // Four spaces per level nest under both "- " and "1. " markers.
+      out.push(`\n${'    '.repeat(Math.max(lists.length - 1, 0))}${list?.ordered ? `${++list.n}.` : '-'}${MARKER_SPACE}`)
+    } else if (tag === 'table') {
+      table = Math.max(table + (closing ? -1 : 1), 0)
+      firstRow = !closing
+      out.push('\n\n')
+    } else if (tag === 'tr') {
+      if (!closing) {
+        cells = 0
+        out.push('\n|')
+      } else if (firstRow) {
+        firstRow = false
+        out.push(`\n|${' --- |'.repeat(cells)}`)
+      }
+    } else if (tag === 'td' || tag === 'th') {
+      if (closing) cells++
+      out.push(closing ? ' |' : ' ')
+    } else if (tag === 'pre') {
+      if (!closing) {
+        pre++
+        open.push({ tag, at: out.length })
+        continue
+      }
+      pre = Math.max(pre - 1, 0)
+      const taken = close(tag)
+      if (taken) out.push(`\n\n\`\`\`\n${taken.inner.replace(/^\n+|\s+$/g, '')}\n\`\`\`\n\n`)
+    } else if (tag === 'a' || (MARKS[tag] && !pre)) {
+      if (!closing) {
+        open.push({ tag, at: out.length, href: tag === 'a' ? attribute(match[3], 'href') : undefined })
+        continue
+      }
+      const taken = close(tag)
+      if (!taken) continue
+      const parts = /^([\s\u0001\u0002]*)([\s\S]*?)([\s\u0001\u0002]*)$/.exec(taken.inner)
+      const body = parts?.[2] ?? ''
+      // Marks and links cannot span a line break in Markdown.
+      if (!parts || !body || /[\n\u0001\u0002]/.test(body)) out.push(taken.inner)
+      else if (tag !== 'a') out.push(`${parts[1]}${MARKS[tag]}${body}${MARKS[tag]}${parts[3]}`)
+      else {
+        const href = decodeEntities(taken.href ?? '')
+        out.push(/^https?:\/\/[^\s<>]+$/.test(href) ? `${parts[1]}[${body}](<${href}>)${parts[3]}` : taken.inner)
+      }
+    }
+  }
+  text(source.slice(position))
+  return out
+    .join('')
+    .replace(/[ \t]*\u0002(?:[ \t]*\u0002)*[ \t]*/g, LIST_BR)
+    .replace(/\u0003\u0002?/g, ' ')
+    .replace(/\u0002(?=\n|$)/g, '')
+    .replace(/[ \t]*\u0001(?:[ \t]*\u0001)+[ \t]*/g, '\n\n')
+    .replace(/[ \t]*\u0001[ \t]*(?=\n\n|$)/g, '')
+    .replace(/(^|\n\n)[ \t]*\u0001/g, '$1')
+    .replace(/[ \t]*[\u0001\u0002][ \t]*/g, '  \n')
+    .replace(/([^ \n]) (?=\n)/g, '$1')
+    .replace(/\n[ \t]+(?=\n)/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+}
+
+/** Comment text as the HTML Azure DevOps stores. */
+function textToHtml(text: string): string {
+  const escape = (line: string) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  return text
+    .split('\n')
+    .map((line) => `<div>${escape(line) || '<br>'}</div>`)
+    .join('')
+}
+
+/** Orca refuses a render that holds a text over 16 KiB. */
+function clip(text: string, bytes = 15000): string {
+  const size = (value: string) => new TextEncoder().encode(value).length
+  if (size(text) <= bytes) return text
+  let cut = text.slice(0, bytes)
+  while (size(cut) > bytes - 4) cut = cut.slice(0, Math.floor(cut.length * 0.9))
+  return `${cut}…`
 }
 
 export function workspaceName(id: number, title: string): string {
@@ -83,7 +260,7 @@ export function workspaceName(id: number, title: string): string {
 }
 
 /** The agent's launch prompt: the work item fenced and marked as untrusted data. */
-export function workItemPrompt(item: WorkItem): string {
+export function workItemPrompt(item: WorkItem, sections: WorkItemDetail['sections']): string {
   // The item's text must not be able to close the fence early.
   const fenced = (text: string) => text.replace(/<\/?work-item/gi, '[work-item')
   return [
@@ -100,13 +277,49 @@ export function workItemPrompt(item: WorkItem): string {
         `Type: ${item.type}`,
         `Title: ${item.title}`,
         `URL: ${item.url}`,
-        '',
-        'Description:',
-        item.description || '(none)'
+        ...(sections.length ? sections : [{ title: 'Description', markdown: '(none)' }]).flatMap((s) => [
+          '',
+          `${s.title}:`,
+          s.markdown
+        ])
       ].join('\n')
     ),
     '</work-item>'
   ].join('\n')
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+/** A work item's non-work-item relation, with a web address where one can be built. */
+export function linkOf(base: string, project: string, relation: Relation): WorkItemLink {
+  const name = relation.attributes?.name ?? relation.rel
+  if (relation.rel === 'Hyperlink')
+    return {
+      label: 'Link',
+      text: relation.attributes?.comment || relation.url,
+      ...(/^https?:\/\//.test(relation.url) ? { url: relation.url } : {})
+    }
+  if (relation.rel === 'AttachedFile') return { label: 'Attachment', text: name }
+  // vstfs:///Git/PullRequestId/<project id>%2F<repository id>%2F<number>
+  const [, tool, kind, rest = ''] = /^vstfs:\/\/\/(\w+)\/(\w+)\/(.+)$/.exec(relation.url) ?? []
+  const [first = '', second = '', ...others] = safeDecode(rest).split('/')
+  const tail = others.join('/')
+  const git = `${base}/${first}/_git/${second}`
+  if (tool === 'Git' && kind === 'PullRequestId')
+    return { label: 'Pull request', text: `!${tail}`, url: `${git}/pullrequest/${tail}` }
+  if (tool === 'Git' && kind === 'Commit')
+    return { label: 'Commit', text: tail.slice(0, 8), url: `${git}/commit/${tail}` }
+  if (tool === 'Git' && kind === 'Ref')
+    return { label: 'Branch', text: tail.replace(/^GB/, ''), url: `${git}?version=${encodeURIComponent(tail)}` }
+  if (tool === 'Build' && kind === 'Build')
+    return { label: 'Build', text: first, url: `${base}/${encodeURIComponent(project)}/_build/results?buildId=${first}` }
+  return { label: name, text: rest ? safeDecode(rest) : relation.url }
 }
 
 /** Turns an HTTP failure into a message for the panel; never includes the token. */
@@ -152,32 +365,73 @@ async function ado<T>(base: string, token: string, path: string, body?: unknown)
   return (await response.json()) as T
 }
 
-type RawItem = { id: number; fields: Record<string, unknown> }
+const displayName = (value: unknown) =>
+  typeof value === 'string' ? value : ((value as { displayName?: string } | null | undefined)?.displayName ?? '')
 
 function toWorkItem(connection: Connection, raw: RawItem): WorkItem {
   const text = (key: string) => {
     const value = raw.fields[key]
     return typeof value === 'string' ? value : ''
   }
-  const assigned = raw.fields['System.AssignedTo'] as { displayName?: string } | string | undefined
   const project = text('System.TeamProject')
-  const description = htmlToText(text('System.Description') || text('Microsoft.VSTS.TCM.ReproSteps'))
   return {
     connectionId: connection.id,
     id: raw.id,
     title: text('System.Title'),
     type: text('System.WorkItemType'),
     state: text('System.State'),
-    assignedTo: typeof assigned === 'string' ? assigned : (assigned?.displayName ?? ''),
+    assignedTo: displayName(raw.fields['System.AssignedTo']),
     project,
     areaPath: text('System.AreaPath'),
     iterationPath: text('System.IterationPath'),
     changedDate: text('System.ChangedDate'),
-    description:
-      description.length > MAX_DESCRIPTION ? `${description.slice(0, MAX_DESCRIPTION)}…` : description,
     url: `${connection.organizationUrl}/${encodeURIComponent(project)}/_workitems/edit/${raw.id}`
   }
 }
+
+/** "Microsoft.VSTS.TCM.ReproSteps" -> "Repro Steps"; custom fields have no better name here. */
+function fieldLabel(ref: string): string {
+  return ref
+    .slice(ref.lastIndexOf('.') + 1)
+    .replace(/_/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+}
+
+/** Every field the header does not show: long text as Markdown sections, the rest as values. */
+function fieldsOf(raw: RawItem): Pick<WorkItemDetail, 'fields' | 'sections'> {
+  const rank = (ref: string) => ORDER.indexOf(ref) + 1 || ORDER.length + 1
+  const fields: WorkItemDetail['fields'] = []
+  const sections: WorkItemDetail['sections'] = []
+  for (const [ref, value] of Object.entries(raw.fields).sort(([a], [b]) => rank(a) - rank(b))) {
+    if (HIDDEN.test(ref)) continue
+    const label = fieldLabel(ref)
+    if (typeof value === 'number' || typeof value === 'boolean') fields.push({ label, value: String(value) })
+    else if (typeof value !== 'string') {
+      if (displayName(value)) fields.push({ label, value: displayName(value) })
+    } else if (RICH.includes(ref) || /<[a-z][^>]*>/i.test(value) || value.length > 200 || value.includes('\n')) {
+      const markdown =
+        raw.multilineFieldsFormat?.[ref]?.toLowerCase() === 'markdown' ? value.trim() : htmlToMarkdown(value)
+      if (markdown) sections.push({ title: label, markdown: clip(markdown) })
+    } else if (value) {
+      const date = /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value)
+      fields.push({
+        label,
+        value: date ? new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : value
+      })
+    }
+  }
+  return { fields, sections }
+}
+
+const toComment = (raw: RawComment): Comment => ({
+  id: raw.id ?? raw.commentId ?? 0,
+  author: raw.createdBy?.displayName ?? 'Someone',
+  date: raw.createdDate ?? '',
+  markdown: clip(raw.format === 'markdown' ? (raw.text ?? '').trim() : htmlToMarkdown(raw.text ?? ''), 6000)
+})
+
+const commentsPath = (item: WorkItem) =>
+  `${encodeURIComponent(item.project)}/_apis/wit/workItems/${item.id}/comments`
 
 async function fetchItems(connection: Connection, token: string, ids: number[]): Promise<WorkItem[]> {
   const items: WorkItem[] = []
@@ -186,12 +440,17 @@ async function fetchItems(connection: Connection, token: string, ids: number[]):
       connection.organizationUrl,
       token,
       `_apis/wit/workitemsbatch?${API}`,
-      { ids: ids.slice(i, i + BATCH), fields: FIELDS, errorPolicy: 'omit' }
+      { ids: ids.slice(i, i + BATCH), fields: LIST_FIELDS, errorPolicy: 'omit' }
     )
     // `omit` answers null for items the token cannot read.
     items.push(...batch.value.filter(Boolean).map((raw) => toWorkItem(connection, raw)))
   }
   return items
+}
+
+/** One work item with every field and its relations. */
+function fetchItem(connection: Connection, token: string, id: number): Promise<RawItem> {
+  return ado<RawItem>(connection.organizationUrl, token, `_apis/wit/workitems/${itemId(id)}?$expand=relations&${API}`)
 }
 
 type QueryResult = {
@@ -310,6 +569,76 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { results }
   })
 
+  orca.panels.handle('workItems.get', async ({ connectionId, id }) => {
+    const connection = await find(connectionId)
+    const pat = await token(connection)
+    const raw = await fetchItem(connection, pat, id)
+    const item = toWorkItem(connection, raw)
+    const relatedNames = new Map<number, string>()
+    const artifacts: WorkItemLink[] = []
+    for (const relation of raw.relations ?? []) {
+      const workItem = /\/_apis\/wit\/workItems\/(\d+)$/i.exec(relation.url)
+      if (workItem) relatedNames.set(Number(workItem[1]), relation.attributes?.name ?? 'Related')
+      else artifacts.push(linkOf(connection.organizationUrl, item.project, relation))
+    }
+    const [related, discussion, linked] = await Promise.all([
+      fetchItems(connection, pat, [...relatedNames.keys()].slice(0, BATCH)),
+      // The item is still worth showing when its discussion cannot be read.
+      ado<{ totalCount?: number; comments?: RawComment[] }>(
+        connection.organizationUrl,
+        pat,
+        `${commentsPath(item)}?$top=50&order=desc&${COMMENTS_API}`
+      ).then(
+        (list) => ({ comments: (list.comments ?? []).map(toComment), commentCount: list.totalCount ?? list.comments?.length ?? 0 }),
+        (error: Error) => ({ comments: [], commentCount: 0, commentsError: error.message })
+      ),
+      links()
+    ])
+    const link = linked.find((l) => l.connectionId === connectionId && l.workItemId === item.id)
+    const tags = raw.fields['System.Tags']
+    return {
+      item: {
+        ...item,
+        ...(link ? { workspaceId: link.workspaceId } : {}),
+        reason: displayName(raw.fields['System.Reason']),
+        tags: typeof tags === 'string' ? tags.split(';').map((t) => t.trim()).filter(Boolean) : [],
+        ...fieldsOf(raw),
+        related: related.map((r) => ({
+          relation: relatedNames.get(r.id) ?? 'Related',
+          id: r.id,
+          title: r.title,
+          type: r.type,
+          state: r.state
+        })),
+        links: artifacts,
+        ...discussion
+      }
+    }
+  })
+
+  orca.panels.handle('comments.add', async ({ connectionId, id, text }) => {
+    const body = text.trim()
+    if (!body) throw invalid('Comment is empty.')
+    const connection = await find(connectionId)
+    const pat = await token(connection)
+    // Read first: the comments route needs the item's project.
+    const [item] = await fetchItems(connection, pat, [itemId(id)])
+    if (!item) throw new Error(`Work item ${id} was not found.`)
+    try {
+      const created = await ado<RawComment>(connection.organizationUrl, pat, `${commentsPath(item)}?${COMMENTS_API}`, {
+        text: textToHtml(body)
+      })
+      return { comment: toComment(created) }
+    } catch (error) {
+      const message = (error as Error).message
+      throw new Error(
+        /\((401|403)\)/.test(message)
+          ? 'Azure DevOps refused the comment. The token needs the Work Items (Read & write) scope.'
+          : message
+      )
+    }
+  })
+
   orca.panels.handle('start.options', async ({ connectionId, project }) => {
     const [{ projects }, map, agent] = await Promise.all([
       orca.host.call('project.list'),
@@ -328,8 +657,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('workspace.start', async ({ connectionId, workItemId, projectId }) => {
     const connection = await find(connectionId)
     // Fetched again here so the prompt is built from Azure DevOps, not from what a panel sent.
-    const [item] = await fetchItems(connection, await token(connection), [workItemId])
-    if (!item) throw new Error(`Work item ${workItemId} was not found.`)
+    const raw = await fetchItem(connection, await token(connection), workItemId)
+    const item = toWorkItem(connection, raw)
     const { projects } = await orca.host.call('project.list')
     const project = projects.find((p) => p.id === projectId)
     if (!project) throw invalid('Unknown Orca project.')
@@ -339,7 +668,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       ...(project.hostId ? { hostId: project.hostId } : {}),
       name: workspaceName(item.id, item.title),
       agent: typeof agent === 'string' && agent.trim() ? agent.trim() : 'claude',
-      prompt: workItemPrompt(item)
+      prompt: workItemPrompt(item, fieldsOf(raw).sections)
     })
     const map = ((await orca.storage.get(PROJECT_MAP)) as Record<string, string> | null) ?? {}
     await orca.storage.set(PROJECT_MAP, { ...map, [`${connectionId}/${item.project}`]: projectId })

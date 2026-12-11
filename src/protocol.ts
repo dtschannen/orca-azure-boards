@@ -24,11 +24,30 @@ export type WorkItem = {
   iterationPath: string
   /** ISO date of the last change. */
   changedDate: string
-  /** Plain text, from the HTML description (or a bug's repro steps). */
-  description: string
   url: string
   /** The Orca workspace started from this item, if any. */
   workspaceId?: string
+}
+
+export type Comment = { id: number; author: string; date: string; markdown: string }
+
+/** A pull request, commit, branch, build, hyperlink or attachment on a work item. */
+export type WorkItemLink = { label: string; text: string; url?: string }
+
+/** Everything the detail view shows; rich text arrives as Markdown. */
+export type WorkItemDetail = WorkItem & {
+  reason: string
+  tags: string[]
+  /** Every other field with a short value, custom fields included. */
+  fields: { label: string; value: string }[]
+  /** Description, repro steps, acceptance criteria and other long text fields. */
+  sections: { title: string; markdown: string }[]
+  related: { relation: string; id: number; title: string; type: string; state: string }[]
+  links: WorkItemLink[]
+  /** Newest first, at most 50. */
+  comments: Comment[]
+  commentCount: number
+  commentsError?: string
 }
 
 /** One connection's answer: its items, or why it failed. */
@@ -63,6 +82,12 @@ declare module 'orca' {
     }
     /** All connections, or one; a failing connection reports its error beside the others. */
     'workItems.list': { input: { connectionId?: string }; output: { results: ConnectionResult[] } }
+    'workItems.get': { input: { connectionId: string; id: number }; output: { item: WorkItemDetail } }
+    /** Posts a comment to the work item's discussion; needs a token with Work Items (Read & write). */
+    'comments.add': {
+      input: { connectionId: string; id: number; text: string }
+      output: { comment: Comment }
+    }
     /** Orca projects to start a workspace in, the one used last for this Azure DevOps project,
      *  and the agent from Settings. */
     'start.options': {

@@ -29,15 +29,20 @@ Related upstream work: [#11125](https://github.com/stablyai/orca/issues/11125),
 - Connections: any number of `{ name, organization URL, saved query }` entries (for example
   "Internal", "Client A"), on dev.azure.com or Azure DevOps Server 2022 and later. Add, edit,
   delete and "Test connection" (shows who the token signs in as, or the error).
-- Auth: a personal access token (PAT) per organization, with *Work Items (Read)* scope at least.
+- Auth: a personal access token (PAT) per organization, with *Work Items (Read)* scope at least;
+  *Work Items (Read & write)* to add comments.
   It is kept in Orca's encrypted plugin secrets (`secrets:own`), never in settings or storage,
   and only the worker reads it.
 - Panel: work items from all connections, or one: open items assigned to you (state not Closed
   or Removed, newest change first), or a saved query per connection. Filter by connection, type
   and state, and search by title or id. A connection that fails shows its error above the list
   and does not hide the others.
-- Detail view: id, title, type, state, assignee, area, iteration, description as plain text, and
-  "Open in Azure DevOps".
+- Detail view: type, state, reason, assignee and tags; description, repro steps, acceptance
+  criteria and other rich text with its formatting (headings, lists, tables, links, code); related
+  work items (press one to open it); pull requests, commits, branches, builds, links and
+  attachments; every other field, custom ones included; and "Open in Azure DevOps". Images in a
+  description show as a note, since a panel cannot load Azure DevOps attachments.
+- Discussion: the newest 50 comments, and a box to add one.
 - Start workspace: pick an Orca project (remembered per Azure DevOps project); the plugin creates
   a workspace named `ab-<id>-<title>` and starts the agent from Settings with the work item in
   the prompt, marked as untrusted task data. It keeps its own work item ↔ workspace link list
@@ -49,7 +54,7 @@ Related upstream work: [#11125](https://github.com/stablyai/orca/issues/11125),
 - Entra ID sign-in through the Azure CLI (`az account get-access-token`), with a separate
   `AZURE_CONFIG_DIR` per connection so internal and client tenants never mix. For tenants that
   block PATs.
-- Writes: change state, add a comment, link the pull request.
+- More writes: change state, edit fields, link the pull request.
 - Move to the Tasks page once `contributes.taskSources` exists.
 
 ## Setup
@@ -57,7 +62,8 @@ Related upstream work: [#11125](https://github.com/stablyai/orca/issues/11125),
 1. Install: `orca plugin install dtschannen/orca-azure-boards --json` (or `orca plugin dev watch .`
    from a clone) and approve the access it asks for.
 2. In Azure DevOps, create a personal access token (User settings → Personal access tokens) with
-   the scope **Work Items (Read)**. For several organizations, create one per organization, or
+   the scope **Work Items (Read)**, or **Work Items (Read & write)** if you want to add comments
+   from Orca. For several organizations, create one per organization, or
    one for "All accessible organizations" in the same tenant.
 3. Open the **Azure Boards** panel in Orca's right sidebar → *Add connection*: a name, the
    organization URL (`https://dev.azure.com/<org>`, or `https://<server>/<collection>` for Azure

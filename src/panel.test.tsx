@@ -1,7 +1,7 @@
 // `orca plugin test .` runs this in Node with the same runtime and checks Orca uses. The worker is
 // stubbed with mockHost `requests`.
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import type { ConnectionResult, ConnectionView, WorkItem } from './protocol'
+import type { Comment, ConnectionResult, ConnectionView, WorkItem, WorkItemDetail } from './protocol'
 import * as panel from './panel'
 
 const conns: ConnectionView[] = [
@@ -13,7 +13,14 @@ function item(connectionId: string, id: number, extra: Partial<WorkItem> = {}): 
   return {
     connectionId, id, title: `Item ${id}`, type: 'Task', state: 'Active', assignedTo: 'Dana', project: 'Web',
     areaPath: 'Web\\Team', iterationPath: 'Web\\Sprint 1', changedDate: `2026-12-0${id}T00:00:00Z`,
-    description: `Details of ${id}`, url: `https://dev.azure.com/x/Web/_workitems/edit/${id}`, ...extra
+    url: `https://dev.azure.com/x/Web/_workitems/edit/${id}`, ...extra
+  }
+}
+
+function detailOf(base: WorkItem, extra: Partial<WorkItemDetail> = {}): WorkItemDetail {
+  return {
+    ...base, reason: 'Approved', tags: ['crm'], fields: [{ label: 'Priority', value: '2' }],
+    sections: [{ title: 'Description', markdown: `Details of **${base.id}**` }], related: [], links: [], comments: [], commentCount: 0, ...extra
   }
 }
 
@@ -63,7 +70,7 @@ test('lists items across connections, shows a failing one, filters and searches'
   assert.deepEqual(view.refusals, [])
 })
 
-test('detail: opens Azure DevOps, starts a workspace, then offers to open it', async () => {
+test('detail: shows every part, opens Azure DevOps, starts a workspace, then offers to open it', async () => {
   const started: unknown[] = []
   const opened: unknown[] = []
   const host = mockHost({
@@ -71,6 +78,12 @@ test('detail: opens Azure DevOps, starts a workspace, then offers to open it', a
     requests: {
       'connections.list': () => ({ connections: conns }),
       'workItems.list': () => ({ results: [{ connectionId: 'c1', name: 'Internal', items: [item('c1', 5)] }] }),
+      'workItems.get': ({ id }) => ({
+        item: detailOf(item('c1', id), {
+          related: id === 5 ? [{ relation: 'Parent', id: 3, title: 'Epic', type: 'Epic', state: 'New' }] : [],
+          links: [{ label: 'Pull request', text: '!12', url: 'https://dev.azure.com/x/p/_git/r/pullrequest/12' }]
+        })
+      }),
       'start.options': () => ({ projects: [{ id: 'p1', name: 'web', hostId: 'local' }, { id: 'p2', name: 'api', hostId: 'local' }], projectId: 'p2', agent: 'claude' }),
       'workspace.start': (input) => (started.push(input), { workspaceId: 'ws-5' }),
       'workspace.open': (input) => (opened.push(input), { opened: true as const })
@@ -78,7 +91,13 @@ test('detail: opens Azure DevOps, starts a workspace, then offers to open it', a
   })
   view = await mount(panel, { host })
   await view.press({ testId: 'c1:5' })
-  assert.ok(view.find({ text: 'Details of 5' }))
+  assert.deepEqual(view.findAll({ type: 'Markdown' }).map((n) => n.props.content), ['Details of **5**'])
+  assert.deepEqual(view.findAll({ type: 'Card' }).map((n) => n.props.title), ['Description', 'Related work', 'Development and links', 'Details', 'Discussion'])
+  assert.deepEqual(view.find({ type: 'KeyValue' })?.props.items, [
+    { label: 'Area', value: 'Web\\Team' },
+    { label: 'Iteration', value: 'Web\\Sprint 1' },
+    { label: 'Priority', value: '2' }
+  ])
   await view.press({ text: 'Open in Azure DevOps' })
   assert.deepEqual(host.callsOf('shell.openExternal'), [{ url: 'https://dev.azure.com/x/Web/_workitems/edit/5' }])
 
@@ -88,6 +107,47 @@ test('detail: opens Azure DevOps, starts a workspace, then offers to open it', a
   assert.deepEqual(started, [{ connectionId: 'c1', workItemId: 5, projectId: 'p2' }])
   await view.press({ text: 'Open workspace' })
   assert.deepEqual(opened, [{ workspaceId: 'ws-5' }])
+
+  // A related item opens in the same view; back returns to the list.
+  await view.press({ testId: 'Parent:3' })
+  assert.ok(view.find({ type: 'Heading', text: 'Item 3' }))
+  await view.press({ text: '← Work items' })
+  assert.ok(view.find({ type: 'List', label: 'Work items' }))
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('discussion: lists comments and adds one; a refused comment keeps the draft', async () => {
+  const sent: unknown[] = []
+  let refuse = true
+  const first: Comment = { id: 1, author: 'Sam', date: '2026-12-01T00:00:00Z', markdown: 'Looks **good**' }
+  const host = mockHost({
+    requests: {
+      'connections.list': () => ({ connections: conns }),
+      'workItems.list': () => ({ results: [{ connectionId: 'c1', name: 'Internal', items: [item('c1', 5)] }] }),
+      'workItems.get': () => ({ item: detailOf(item('c1', 5), { comments: [first], commentCount: 1 }) }),
+      'comments.add': (input) => {
+        if (refuse) throw new Error('The token needs the Work Items (Read & write) scope.')
+        sent.push(input)
+        return { comment: { id: 2, author: 'Dana', date: '2026-12-02T00:00:00Z', markdown: input.text } }
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  await view.press({ testId: 'c1:5' })
+  assert.ok(view.findAll({ type: 'Card' }).some((n) => n.props.title === 'Discussion (1)'))
+  assert.equal(view.find({ text: 'Comment' })?.props.disabled, true)
+  await view.type({ label: 'Comment' }, 'On it')
+  await view.press({ text: 'Comment' })
+  assert.ok(view.find({ text: /Read & write/ }))
+  assert.equal(view.valueOf({ label: 'Comment' }), 'On it')
+
+  refuse = false
+  await view.press({ text: 'Comment' })
+  assert.deepEqual(sent, [{ connectionId: 'c1', id: 5, text: 'On it' }])
+  assert.deepEqual(view.findAll({ type: 'Markdown' }).map((n) => n.props.content), ['Details of **5**', 'On it', 'Looks **good**'])
+  assert.equal(view.valueOf({ label: 'Comment' }), '')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })

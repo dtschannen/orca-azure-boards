@@ -2,6 +2,8 @@
 // network: every Azure DevOps call goes through the worker (src/worker.ts).
 import {
   atom,
+  Badge,
+  Box,
   Button,
   Callout,
   Card,
@@ -10,21 +12,26 @@ import {
   IconButton,
   Input,
   KeyValue,
+  Link,
   List,
   ListItem,
+  Markdown,
   plugin,
   read,
+  RelativeTime,
   Row,
   Select,
   set,
   shell,
+  Skeleton,
   Spinner,
   Stack,
   Text,
+  Textarea,
   update,
   type PanelContext
 } from 'orca'
-import type { ConnectionResult, ConnectionView, OrcaProject, WorkItem } from './protocol'
+import type { ConnectionResult, ConnectionView, OrcaProject, WorkItem, WorkItemDetail } from './protocol'
 
 const ALL = '*'
 
@@ -37,7 +44,10 @@ const connections = atom<ConnectionView[] | null>(null)
 const results = atom<ConnectionResult[] | null>(null)
 const loading = atom(false)
 const filter = atom('filter', { connection: ALL, type: ALL, state: ALL, search: '' }, { persist: 'plugin' })
-const selected = atom<{ connectionId: string; id: number } | null>(null)
+/** The open work item; kept, so the panel comes back to the item being read. */
+const selected = atom<{ connectionId: string; id: number } | null>('selected', null, { persist: 'plugin' })
+const detail = atom<WorkItemDetail | null>(null)
+const commentDraft = atom('commentDraft', '')
 const draft = atom<Draft | null>(null)
 const notes = atom<Record<string, Note>>({})
 const armedDelete = atom<string | null>(null)
@@ -59,9 +69,56 @@ async function loadConnections(): Promise<ConnectionView[]> {
   return list
 }
 
+async function loadDetail(): Promise<void> {
+  const sel = read(selected)
+  if (!sel) return
+  note('detail', null)
+  try {
+    const { item } = await plugin.request('workItems.get', sel, { timeoutMs: 60000 })
+    const now = read(selected)
+    if (now?.connectionId === sel.connectionId && now.id === sel.id) set(detail, item)
+  } catch (error) {
+    note('detail', { tone: 'danger', text: message(error) })
+  }
+}
+
+function openItem(connectionId: string, id: number): void {
+  set(selected, { connectionId, id })
+  set(detail, null)
+  set(startForm, null)
+  set(commentDraft, '')
+  for (const key of ['start', 'comment']) note(key, null)
+  void loadDetail()
+}
+
+function closeItem(): void {
+  set(selected, null)
+  set(detail, null)
+  set(startForm, null)
+  for (const key of ['start', 'comment', 'detail']) note(key, null)
+}
+
+async function addComment(): Promise<void> {
+  const item = read(detail)
+  const text = read(commentDraft).trim()
+  if (!item || !text) return
+  set(busy, true)
+  note('comment', null)
+  try {
+    const { comment } = await plugin.request('comments.add', { connectionId: item.connectionId, id: item.id, text })
+    update(detail, (d) => (d ? { ...d, comments: [comment, ...d.comments], commentCount: d.commentCount + 1 } : d))
+    set(commentDraft, '')
+  } catch (error) {
+    note('comment', { tone: 'danger', text: message(error) })
+  } finally {
+    set(busy, false)
+  }
+}
+
 async function refresh(): Promise<void> {
   set(loading, true)
   note('list', null)
+  void loadDetail()
   try {
     const list = await loadConnections()
     if (list.length === 0) return set(results, [])
@@ -137,6 +194,7 @@ async function startWorkspace(): Promise<void> {
         items: r.items.map((i) => (i.connectionId === form.item.connectionId && i.id === form.item.id ? { ...i, workspaceId } : i))
       }))
     )
+    update(detail, (d) => (d ? { ...d, workspaceId } : d))
     set(startForm, null)
     note('start', { tone: 'success', text: 'Workspace created; the agent is starting.' })
   } catch (error) {
@@ -253,74 +311,213 @@ function Connections() {
   )
 }
 
-function Detail({ item, connectionName }: { item: WorkItem; connectionName: string }) {
+type Tone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+
+// shortcut: tones come from common state names, not the process's state categories; read the
+// categories from Azure DevOps if custom states need the right colour.
+function stateTone(state: string): Tone {
+  if (/^(closed|done|completed|resolved)$/i.test(state)) return 'success'
+  if (/^(removed|cut)$/i.test(state)) return 'danger'
+  if (/^(new|to do|proposed|approved|design)$/i.test(state)) return 'neutral'
+  return 'accent'
+}
+
+function StartWorkspace({ item }: { item: WorkItemDetail }) {
   const form = read(startForm)
+  if (!form) return null
+  return (
+    <Card title="Start workspace">
+      {form.projects.length === 0 ? (
+        <Text muted>No Git projects in Orca yet. Add the repository to Orca first.</Text>
+      ) : (
+        <Stack gap="sm">
+          <Select
+            label="Orca project"
+            value={form.projectId}
+            options={form.projects.map((p) => ({ value: p.id, label: p.name }))}
+            onChange={(projectId) => update(startForm, (f) => (f ? { ...f, projectId } : f))}
+          />
+          <Text size="xs" muted>
+            Starts {form.agent} with #{item.id} in the prompt. Change the agent in Settings → Plugins → Azure Boards.
+          </Text>
+          <Row gap="xs">
+            <Button onPress={startWorkspace} disabled={read(busy)}>
+              Create workspace
+            </Button>
+            <Button variant="ghost" onPress={() => set(startForm, null)}>
+              Cancel
+            </Button>
+          </Row>
+        </Stack>
+      )}
+    </Card>
+  )
+}
+
+function Discussion({ item }: { item: WorkItemDetail }) {
+  const draft = read(commentDraft)
+  return (
+    <Card title={`Discussion${item.commentCount ? ` (${item.commentCount})` : ''}`}>
+      <Stack gap="md">
+        <Stack gap="xs">
+          <Textarea
+            label="Comment"
+            labelHidden
+            rows={3}
+            placeholder="Add a comment"
+            value={draft}
+            onChange={(text) => set(commentDraft, text)}
+          />
+          <Row>
+            <Button size="sm" disabled={read(busy) || !draft.trim()} onPress={addComment}>
+              Comment
+            </Button>
+          </Row>
+          <NoteCallout id="comment" />
+        </Stack>
+        {item.commentsError ? <Callout tone="warning">Comments could not be loaded: {item.commentsError}</Callout> : null}
+        {item.comments.map((c) => (
+          <Box key={c.id} border radius="md" padding="sm" gap="xs">
+            <Row gap="sm" align="center">
+              <Text weight="semibold" size="sm">
+                {c.author}
+              </Text>
+              {Number.isFinite(Date.parse(c.date)) ? <RelativeTime muted at={Date.parse(c.date)} /> : null}
+            </Row>
+            <Markdown content={c.markdown} />
+          </Box>
+        ))}
+        {item.commentCount > item.comments.length ? (
+          <Text size="xs" muted>
+            Showing the newest {item.comments.length} of {item.commentCount} comments.
+          </Text>
+        ) : null}
+      </Stack>
+    </Card>
+  )
+}
+
+function Detail() {
+  const item = read(detail)
+  const back = (
+    <Button variant="ghost" size="sm" onPress={closeItem}>
+      ← Work items
+    </Button>
+  )
+  if (!item)
+    return (
+      <Stack gap="md">
+        <Row>{back}</Row>
+        {read(notes).detail ? <NoteCallout id="detail" /> : <Skeleton lines={8} label="Loading work item" />}
+      </Stack>
+    )
+  const connection = (read(connections) ?? []).find((c) => c.id === item.connectionId)?.name ?? ''
+  const changed = Date.parse(item.changedDate)
   const workspaceId = item.workspaceId
   return (
     <Stack gap="md">
-      <Row>
-        <Button variant="ghost" size="sm" icon="collapse" onPress={() => (set(selected, null), set(startForm, null), note('start', null))}>
-          Back
-        </Button>
-      </Row>
-      <Heading level={2}>
-        #{item.id} {item.title}
-      </Heading>
-      <KeyValue
-        items={[
-          { label: 'Type', value: item.type },
-          { label: 'State', value: item.state },
-          { label: 'Assigned to', value: item.assignedTo || 'Unassigned' },
-          { label: 'Connection', value: connectionName },
-          { label: 'Area', value: item.areaPath },
-          { label: 'Iteration', value: item.iterationPath }
-        ]}
-      />
-      <Row gap="xs" wrap>
-        <Button variant="outline" icon="open-external" onPress={() => shell.openExternal(item.url)}>
+      <Row justify="between" align="center" wrap gap="xs">
+        {back}
+        <Button variant="ghost" size="sm" icon="open-external" onPress={() => shell.openExternal(item.url)}>
           Open in Azure DevOps
         </Button>
+      </Row>
+      <NoteCallout id="detail" />
+      <Stack gap="sm">
+        <Row gap="xs" align="center" wrap>
+          <Badge tone={item.type === 'Bug' ? 'danger' : 'neutral'}>{item.type}</Badge>
+          <Text muted size="sm">
+            #{item.id} · {[connection, item.project].filter(Boolean).join(' / ')}
+          </Text>
+        </Row>
+        <Heading level={2}>{item.title}</Heading>
+        <Row gap="sm" align="center" wrap>
+          <Badge tone={stateTone(item.state)}>{item.state}</Badge>
+          {item.reason ? (
+            <Text muted size="sm">
+              {item.reason}
+            </Text>
+          ) : null}
+          <Text size="sm">{item.assignedTo || 'Unassigned'}</Text>
+          {Number.isFinite(changed) ? (
+            <Text muted size="sm">
+              changed <RelativeTime at={changed} />
+            </Text>
+          ) : null}
+        </Row>
+        {item.tags.length ? (
+          <Row gap="xs" wrap>
+            {item.tags.map((tag) => (
+              <Badge key={tag}>{tag}</Badge>
+            ))}
+          </Row>
+        ) : null}
+      </Stack>
+      <Row gap="xs" wrap>
         {workspaceId ? (
           <Button icon="folder" onPress={() => openWorkspace(workspaceId)}>
             Open workspace
           </Button>
         ) : null}
-        {form ? null : (
-          <Button variant={workspaceId ? 'ghost' : 'solid'} icon="play" onPress={() => openStart(item)}>
+        {read(startForm) ? null : (
+          <Button variant={workspaceId ? 'outline' : 'solid'} icon="play" onPress={() => openStart(item)}>
             {workspaceId ? 'Start another workspace' : 'Start workspace'}
           </Button>
         )}
       </Row>
-      {form ? (
-        <Card title="Start workspace">
-          {form.projects.length === 0 ? (
-            <Text muted>No Git projects in Orca yet. Add the repository to Orca first.</Text>
-          ) : (
-            <Stack gap="sm">
-              <Select
-                label="Orca project"
-                value={form.projectId}
-                options={form.projects.map((p) => ({ value: p.id, label: p.name }))}
-                onChange={(projectId) => update(startForm, (f) => (f ? { ...f, projectId } : f))}
-              />
-              <Text size="xs" muted>
-                Agent: {form.agent} (change it in Settings → Plugins → Azure Boards).
-              </Text>
-              <Row gap="xs">
-                <Button onPress={startWorkspace} disabled={read(busy)}>
-                  Create workspace
-                </Button>
-                <Button variant="ghost" onPress={() => set(startForm, null)}>
-                  Cancel
-                </Button>
-              </Row>
-            </Stack>
-          )}
+      <StartWorkspace item={item} />
+      <NoteCallout id="start" />
+      {item.sections.length === 0 ? (
+        <Card title="Description">
+          <Text muted>No description.</Text>
         </Card>
       ) : null}
-      <NoteCallout id="start" />
-      <Text weight="semibold">Description</Text>
-      <Text muted={!item.description}>{item.description || 'No description.'}</Text>
+      {item.sections.map((section) => (
+        <Card key={section.title} title={section.title}>
+          <Markdown content={section.markdown} />
+        </Card>
+      ))}
+      {item.related.length ? (
+        <Card title="Related work">
+          <List label="Related work">
+            {item.related.map((r) => (
+              <ListItem
+                key={`${r.relation}:${r.id}`}
+                icon={r.type === 'Bug' ? 'bug' : 'file-text'}
+                title={`#${r.id} ${r.title}`}
+                description={`${r.relation} · ${r.type} · ${r.state}`}
+                onPress={() => openItem(item.connectionId, r.id)}
+              />
+            ))}
+          </List>
+        </Card>
+      ) : null}
+      {item.links.length ? (
+        <Card title="Development and links">
+          <Stack gap="xs">
+            {item.links.map((link, index) => (
+              <Row key={index} gap="sm" align="center">
+                <Text muted size="sm">
+                  {link.label}
+                </Text>
+                <Text size="sm" truncate>
+                  {link.url ? <Link href={link.url}>{link.text}</Link> : link.text}
+                </Text>
+              </Row>
+            ))}
+          </Stack>
+        </Card>
+      ) : null}
+      <Card title="Details">
+        <KeyValue
+          items={[
+            { label: 'Area', value: item.areaPath },
+            { label: 'Iteration', value: item.iterationPath },
+            ...item.fields
+          ]}
+        />
+      </Card>
+      <Discussion item={item} />
     </Stack>
   )
 }
@@ -329,6 +526,7 @@ function WorkItems() {
   const list = read(connections)
   const all = read(results)
   const f = read(filter)
+  if (read(selected)) return <Detail />
   if (list && list.length === 0)
     return (
       <EmptyState icon="plug" title="No connections" description="Add an Azure DevOps organization and a personal access token.">
@@ -340,10 +538,6 @@ function WorkItems() {
   if (!all) return <Spinner label="Loading work items" />
 
   const names = Object.fromEntries(all.map((r) => [r.connectionId, r.name]))
-  const sel = read(selected)
-  const current = sel && all.flatMap((r) => r.items).find((i) => i.connectionId === sel.connectionId && i.id === sel.id)
-  if (current) return <Detail item={current} connectionName={names[current.connectionId] ?? ''} />
-
   const shown = all.filter((r) => f.connection === ALL || r.connectionId === f.connection)
   const items = shown.flatMap((r) => r.items)
   const search = f.search.trim().toLowerCase()
@@ -386,7 +580,7 @@ function WorkItems() {
               icon={i.workspaceId ? 'link' : i.type === 'Bug' ? 'bug' : 'file-text'}
               title={`#${i.id} ${i.title}`}
               description={`${i.type} · ${i.state} · ${names[i.connectionId] ?? ''}`}
-              onPress={() => set(selected, { connectionId: i.connectionId, id: i.id })}
+              onPress={() => openItem(i.connectionId, i.id)}
             />
           ))}
         </List>
