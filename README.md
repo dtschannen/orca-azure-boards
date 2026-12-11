@@ -7,8 +7,8 @@ item instead of copying ids and titles from the browser.
 It is built for people who work across **several Azure DevOps organizations and tenants**: an
 internal board plus boards on client tenants, each with its own login.
 
-> Status: early setup. The panel and worker are still the Orca `worker-panel` template; the
-> features below are the plan, not what ships today.
+> Status: v0.1 in development. Connections with a PAT, work items from several organizations,
+> a detail view and "Start workspace" work; not released yet (install from Git, see below).
 
 ## Why a plugin and not the Tasks page
 
@@ -22,20 +22,27 @@ Related upstream work: [#11125](https://github.com/stablyai/orca/issues/11125),
 [#13333](https://github.com/stablyai/orca/issues/13333) and the native implementation in
 [#36252](https://github.com/stablyai/orca/pull/36252).
 
-## Planned features
+## Features
 
-**v0.1: minimum version**
+**v0.1**
 
-- Connections: any number of `{ name, organization URL, auth }` entries (for example
-  "Internal", "Client A"). The token is kept in Orca's encrypted plugin secrets (`secrets:own`),
-  never in settings or storage.
+- Connections: any number of `{ name, organization URL, saved query }` entries (for example
+  "Internal", "Client A"), on dev.azure.com or Azure DevOps Server 2022 and later. Add, edit,
+  delete and "Test connection" (shows who the token signs in as, or the error).
 - Auth: a personal access token (PAT) per organization, with *Work Items (Read)* scope at least.
-- Panel: work items from all connections, or one, from "assigned to me" or a saved query
-  (WIQL over the REST API); filter by state and type, and search.
-- Detail view: title, type, state, assignee, description, link to the item in Azure DevOps.
-- Start workspace: pick an Orca project, then the plugin creates a worktree and starts an agent
-  with the work item in the prompt (`workspace.create`, `agent:launch`). The plugin keeps its own
-  work item ↔ workspace link list, since Orca links workspaces only to its built-in trackers.
+  It is kept in Orca's encrypted plugin secrets (`secrets:own`), never in settings or storage,
+  and only the worker reads it.
+- Panel: work items from all connections, or one: open items assigned to you (state not Closed
+  or Removed, newest change first), or a saved query per connection. Filter by connection, type
+  and state, and search by title or id. A connection that fails shows its error above the list
+  and does not hide the others.
+- Detail view: id, title, type, state, assignee, area, iteration, description as plain text, and
+  "Open in Azure DevOps".
+- Start workspace: pick an Orca project (remembered per Azure DevOps project); the plugin creates
+  a workspace named `ab-<id>-<title>` and starts the agent from Settings with the work item in
+  the prompt, marked as untrusted task data. It keeps its own work item ↔ workspace link list
+  (Orca links workspaces only to its built-in trackers) and shows "Open workspace" for linked
+  items.
 
 **Later**
 
@@ -44,6 +51,22 @@ Related upstream work: [#11125](https://github.com/stablyai/orca/issues/11125),
   block PATs.
 - Writes: change state, add a comment, link the pull request.
 - Move to the Tasks page once `contributes.taskSources` exists.
+
+## Setup
+
+1. Install: `orca plugin install dtschannen/orca-azure-boards --json` (or `orca plugin dev watch .`
+   from a clone) and approve the access it asks for.
+2. In Azure DevOps, create a personal access token (User settings → Personal access tokens) with
+   the scope **Work Items (Read)**. For several organizations, create one per organization, or
+   one for "All accessible organizations" in the same tenant.
+3. Open the **Azure Boards** panel in Orca's right sidebar → *Add connection*: a name, the
+   organization URL (`https://dev.azure.com/<org>`, or `https://<server>/<collection>` for Azure
+   DevOps Server) and the token. Optionally a saved query id (the GUID in the query's URL) to
+   list that query instead of your assigned items. Press *Test connection*.
+4. Settings → Plugins → Azure Boards → **Agent**: the agent "Start workspace" launches
+   (default `claude`).
+
+Screenshots will follow.
 
 ## How it works
 
@@ -56,7 +79,7 @@ No build step: Orca transpiles `.ts`/`.tsx` when it loads them.
 
 ## Develop
 
-Needs Orca ≥ 1.4.246 with plugins turned on (Settings → Plugins).
+Needs Orca ≥ 1.4.259 with plugins turned on (Settings → Plugins).
 
 ```sh
 orca plugin types .            # writes .orca/types (git-ignored) for the editor and tsc
