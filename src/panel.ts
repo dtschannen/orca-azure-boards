@@ -33,6 +33,7 @@ const ui = {
 }
 let listScroll = 0
 let loadedAt = 0
+let refreshes = 0
 /** Sections the person folded; a redraw keeps them folded. */
 const folded = new Set<string>()
 /** Pictures by connection and address: asked for once, then drawn at once on every redraw. */
@@ -78,7 +79,8 @@ function icon(name: keyof typeof ICONS): SVGElement {
 
 type ButtonOptions = { kind?: 'primary' | 'subtle' | 'danger'; disabled?: boolean; title?: string }
 const button = (label: Child | Child[], onclick: () => unknown, { kind, disabled, title }: ButtonOptions = {}) =>
-  h(`button.btn${kind ? `.${kind}` : ''}`, { type: 'button', onclick, disabled, title, 'aria-label': title }, label)
+  // aria-disabled, not disabled: a disabled button drops keyboard focus when the panel redraws.
+  h(`button.btn${kind ? `.${kind}` : ''}`, { type: 'button', onclick: () => disabled || onclick(), 'aria-disabled': disabled, title, 'aria-label': title }, label)
 
 const bar = (tone: 'good' | 'bad' | 'warn', text: string) => h(`div.bar.${tone}`, { role: tone === 'bad' ? 'alert' : 'status' }, text)
 const noteBar = (key: string) => (ui.notes[key] ? bar(ui.notes[key].tone, ui.notes[key].text) : null)
@@ -101,10 +103,14 @@ function picture(connectionId: string, url: string): Promise<string | undefined>
   let request = pictureRequests.get(key)
   if (!request) {
     request = orca.plugin.request('image.get', { connectionId, url }, { timeoutMs: 60000 }).then(
-      ({ src }) => (src && /^data:image\/(png|jpeg|gif|webp|bmp);base64,/.test(src) ? src : undefined),
-      () => undefined
+      ({ src }) => {
+        const picture = src && /^data:image\/(png|jpeg|gif|webp|bmp);base64,/.test(src) ? src : undefined
+        pictures.set(key, picture)
+        return picture
+      },
+      // No answer is not "no picture": the next redraw asks again.
+      () => void pictureRequests.delete(key)
     )
-    void request.then((src) => pictures.set(key, src))
     pictureRequests.set(key, request)
   }
   return request
@@ -121,15 +127,38 @@ function avatar(name: string, connectionId?: string, url?: string): HTMLElement 
   return element
 }
 
+const RICH_TAGS = new Set('P BR STRONG EM S CODE PRE A IMG UL OL LI H1 H2 H3 H4 H5 H6 HR BLOCKQUOTE TABLE THEAD TBODY TR TH TD'.split(' '))
+const RICH_ATTRIBUTES: Record<string, RegExp> = { 'A href': /^(https?:\/\/|#\d+$)/i, 'IMG data-src': /^https?:\/\//i, 'IMG alt': /^/, 'LI value': /^\d+$/ }
+
+/**
+ * Second lock behind the renderer: parsed where nothing runs or loads, and only the renderer's
+ * own tags and attributes reach the page. The frame can read this plugin's secrets, so work item
+ * text must never become script.
+ */
+function safeHtml(html: string): DocumentFragment {
+  const template = document.createElement('template')
+  template.innerHTML = html
+  for (const element of [...template.content.querySelectorAll('*')]) {
+    if (!RICH_TAGS.has(element.tagName)) element.replaceWith(element.textContent ?? '')
+    else
+      for (const { name, value } of [...element.attributes])
+        if (!RICH_ATTRIBUTES[`${element.tagName} ${name}`]?.test(value)) element.removeAttribute(name)
+  }
+  return template.content
+}
+
 function rich(markdown: string, connectionId: string): HTMLElement {
-  const element = h('div.rich')
-  element.innerHTML = markdownToHtml(markdown)
+  const element = h('div.rich', {}, safeHtml(markdownToHtml(markdown)))
   for (const image of element.querySelectorAll<HTMLImageElement>('img[data-src]')) {
     const url = image.dataset.src ?? ''
     const show = (src: string | undefined) => {
       if (src) image.src = src
-      // Too large, not a picture, or not from this organization: say so and offer the address.
-      else image.replaceWith(h('a', { href: url }, `[image${image.alt ? `: ${image.alt}` : ''}]`))
+      // Too large, not a picture, or not from this organization: say so and offer the address,
+      // unless the picture already sits in a link.
+      else {
+        const text = `[image${image.alt ? `: ${image.alt}` : ''}]`
+        image.replaceWith(image.closest('a') ? text : h('a', { href: url }, text))
+      }
     }
     const key = `${connectionId} ${url}`
     if (pictures.has(key)) show(pictures.get(key))
@@ -170,10 +199,12 @@ async function loadDetail(): Promise<void> {
   note('detail', null)
   try {
     const { item, icons } = await orca.plugin.request('workItems.get', selected, { timeoutMs: 60000 })
-    if (ui.selected?.connectionId !== selected.connectionId || ui.selected.id !== selected.id) return
+    if (ui.selected !== selected) return
     Object.assign(ui.icons, icons)
     ui.detail = item
   } catch (error) {
+    // The answer for an item the person has already left says nothing about the open one.
+    if (ui.selected !== selected) return
     note('detail', { tone: 'bad', text: message(error) })
   }
   render()
@@ -222,19 +253,30 @@ async function addComment(): Promise<void> {
 }
 
 async function refresh(): Promise<void> {
+  // Only the newest of overlapping refreshes may draw: an older answer can arrive last.
+  const run = ++refreshes
   ui.loading = true
   note('list', null)
   render()
   void loadDetail()
   try {
-    ui.connections = (await orca.plugin.request('connections.list')).connections
-    if (ui.connections.length === 0) ui.results = []
+    const { connections } = await orca.plugin.request('connections.list')
+    if (run !== refreshes) return
+    ui.connections = connections
+    // The connection filter is hidden with one connection: a saved choice must not filter unseen.
+    if (ui.filter.connection !== ALL && (connections.length < 2 || !connections.some((c) => c.id === ui.filter.connection))) {
+      ui.filter.connection = ALL
+      persist()
+    }
+    if (connections.length === 0) ui.results = []
     else {
       const answer = await orca.plugin.request('workItems.list', {}, { timeoutMs: 120000 })
+      if (run !== refreshes) return
       ui.results = answer.results
       Object.assign(ui.icons, answer.icons)
     }
   } catch (error) {
+    if (run !== refreshes) return
     note('list', { tone: 'bad', text: message(error) })
   }
   ui.loading = false
@@ -298,11 +340,20 @@ async function openStart(item: WorkItem): Promise<void> {
   note('start', null)
   try {
     const options = await orca.plugin.request('start.options', { connectionId: item.connectionId, project: item.project })
+    if (!ui.selected || draftKey(ui.selected) !== draftKey(item)) return
     ui.start = { item, projects: options.projects, projectId: options.projectId ?? options.projects[0]?.id ?? '', agent: options.agent }
   } catch (error) {
+    if (!ui.selected || draftKey(ui.selected) !== draftKey(item)) return
     note('start', { tone: 'bad', text: message(error) })
   }
   render()
+}
+
+/** Shows the item's workspace, or none, in the list and on the open item. */
+function setWorkspace(of: { connectionId: string; id: number }, workspaceId: string | undefined): void {
+  for (const result of ui.results ?? [])
+    for (const item of result.items) if (draftKey(item) === draftKey(of)) item.workspaceId = workspaceId
+  if (ui.detail && draftKey(ui.detail) === draftKey(of)) ui.detail = { ...ui.detail, workspaceId }
 }
 
 async function startWorkspace(): Promise<void> {
@@ -317,10 +368,7 @@ async function startWorkspace(): Promise<void> {
       { connectionId: form.item.connectionId, workItemId: form.item.id, projectId: form.projectId },
       { timeoutMs: 120000 }
     )
-    for (const result of ui.results ?? [])
-      for (const item of result.items)
-        if (item.connectionId === form.item.connectionId && item.id === form.item.id) item.workspaceId = workspaceId
-    if (ui.detail?.id === form.item.id && ui.detail.connectionId === form.item.connectionId) ui.detail = { ...ui.detail, workspaceId }
+    setWorkspace(form.item, workspaceId)
     ui.start = null
     note('start', { tone: 'good', text: 'Workspace created; the agent is starting.' })
   } catch (error) {
@@ -330,18 +378,24 @@ async function startWorkspace(): Promise<void> {
   render()
 }
 
-async function openWorkspace(workspaceId: string): Promise<void> {
+async function openWorkspace(item: WorkItem): Promise<void> {
   try {
-    await orca.plugin.request('workspace.open', { workspaceId })
+    await orca.plugin.request('workspace.open', { workspaceId: item.workspaceId ?? '' })
   } catch (error) {
-    note('start', { tone: 'bad', text: message(error) })
+    // Most likely deleted in Orca: offer a new one instead of a button that cannot work.
+    setWorkspace(item, undefined)
+    note('start', { tone: 'bad', text: `${message(error)} If the workspace was deleted in Orca, start a new one.` })
     render()
   }
 }
 
 /** Orca asks the person before it opens the address; only called from a click. */
 function openExternal(url: string): void {
-  if (/^https?:\/\//i.test(url)) void orca.shell?.openExternal(url)
+  if (!/^https?:\/\//i.test(url)) return
+  if (orca.shell) return void orca.shell.openExternal(url)
+  // No way to open a browser from here (Orca in a browser client): show the address to copy.
+  note(ui.selected ? 'detail' : 'list', { tone: 'good', text: url })
+  render()
 }
 
 // ---- views ----
@@ -487,7 +541,7 @@ function connectionForm(draft: Draft): HTMLElement {
     h(
       'div.row',
       {},
-      h('button.btn.primary', { type: 'submit', disabled: ui.busy }, 'Save'),
+      h('button.btn.primary', { type: 'submit', 'aria-disabled': ui.busy }, 'Save'),
       button('Cancel', () => {
         ui.draft = null
         render()
@@ -689,7 +743,7 @@ function detailView(): HTMLElement {
         'div.row',
         {},
         item.workspaceId
-          ? button([icon('play'), 'Open workspace'], () => openWorkspace(item.workspaceId as string), { kind: 'primary' })
+          ? button([icon('play'), 'Open workspace'], () => openWorkspace(item), { kind: 'primary' })
           : ui.start
             ? null
             : button([icon('play'), 'Start workspace'], () => openStart(item), { kind: 'primary' })
@@ -729,16 +783,26 @@ sheet.replaceSync(STYLES)
 document.adoptedStyleSheets = [sheet]
 const app = document.body.appendChild(h('div'))
 
-/** Draws the whole panel again, keeping the caret where the person was typing. */
+const controls = () => [...app.querySelectorAll<HTMLElement>('button, a[href], input, select, textarea, summary')]
+let drawn = ''
+
+/**
+ * Draws the whole panel again and keeps the keyboard where it was: the same field with its caret,
+ * else the control in the same place (Delete becomes Confirm delete), else the first control of a
+ * new screen.
+ */
 function render(): void {
   const active = document.activeElement as HTMLInputElement | null
-  const focus = active?.id ? { id: active.id, start: active.selectionStart, end: active.selectionEnd } : null
+  const focus = active && app.contains(active) ? { id: active.id, index: controls().indexOf(active), start: active.selectionStart, end: active.selectionEnd } : null
+  const screen = ui.selected ? `item ${draftKey(ui.selected)}` : `${ui.view} ${ui.draft ? 'form' : ''}`
   app.replaceChildren(ui.selected ? detailView() : mainView())
+  const same = screen === drawn
+  drawn = screen
   if (!focus) return
-  const element = document.getElementById(focus.id) as HTMLInputElement | null
-  element?.focus()
+  const element = ((focus.id && document.getElementById(focus.id)) || controls()[same ? focus.index : 0]) as HTMLInputElement | undefined
+  element?.focus({ preventScroll: true })
   // Selects and buttons have no caret.
-  if (element && typeof focus.start === 'number' && typeof focus.end === 'number') element.setSelectionRange(focus.start, focus.end)
+  if (element?.id === focus.id && focus.id && typeof focus.start === 'number' && typeof focus.end === 'number') element.setSelectionRange(focus.start, focus.end)
 }
 
 // Links never navigate the frame: a work item of the open organization opens here, any other web
@@ -755,6 +819,11 @@ document.addEventListener('click', (event) => {
   const mention = /^#(\d+)$/.exec(href) ?? (base && href.toLowerCase().startsWith(`${base}/`) ? /\/_workitems\/edit\/(\d+)\/?(?:[?#].*)?$/i.exec(href) : null)
   if (mention && ui.selected) openItem(ui.selected.connectionId, Number(mention[1]))
   else openExternal(href)
+})
+
+// A middle click would load the address inside the frame.
+document.addEventListener('auxclick', (event) => {
+  if ((event.target as Element | null)?.closest?.('a[href]')) event.preventDefault()
 })
 
 // Escape goes back, as long as nobody is typing.

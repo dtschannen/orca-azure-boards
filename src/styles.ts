@@ -47,7 +47,7 @@ a:hover { text-decoration: underline; }
 .btn.subtle { background: none; font-weight: 400; }
 .btn.subtle:hover { background: var(--hover); }
 .btn.danger { color: var(--bad); }
-.btn:disabled { opacity: .5; cursor: default; }
+.btn[aria-disabled="true"] { opacity: .5; cursor: default; }
 .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .grow { flex: 1; }
 
@@ -99,7 +99,7 @@ span.wit { width: 12px; height: 12px; margin: 4px 2px 0; border-radius: 2px; }
 .core dt { flex: 0 0 68px; color: var(--text2); }
 .core dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 
-.columns { display: grid; gap: 0 32px; }
+.columns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0 32px; }
 @media (min-width: 860px) { .columns { grid-template-columns: minmax(0, 1fr) 300px; align-items: start; } }
 .group { border-bottom: 1px solid var(--line); padding: 4px 0 12px; }
 .group > summary { display: flex; align-items: center; gap: 6px; padding: 8px 0; font-size: 15px; font-weight: 600; cursor: pointer; list-style: none; }
