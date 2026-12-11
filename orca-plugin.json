@@ -1,0 +1,35 @@
+{
+  "manifestVersion": 2,
+  "id": "azure-boards",
+  "name": "Azure Boards",
+  "version": "0.1.0",
+  "description": "Azure DevOps Boards work items in an Orca sidebar panel, across several organizations and tenants, with a workspace started from any item.",
+  "author": {
+    "name": "Dario Tschannen",
+    "url": "https://github.com/dtschannen"
+  },
+  "repository": "https://github.com/dtschannen/orca-azure-boards",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "azure-boards",
+        "title": "Azure Boards",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
