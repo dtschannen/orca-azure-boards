@@ -2,7 +2,7 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { Connection } from './protocol'
 import * as main from './worker'
-import { htmlToMarkdown, linkOf, normalizeOrganizationUrl, workItemPrompt, workspaceName } from './worker'
+import { formatDate, htmlToMarkdown, linkOf, normalizeOrganizationUrl, workItemPrompt, workspaceName } from './worker'
 
 const TOKEN = 'test-pat-not-real'
 const internal: Connection = { id: 'c1', name: 'Internal', organizationUrl: 'https://dev.azure.com/contoso' }
@@ -244,6 +244,8 @@ test('helpers: URL, HTML to Markdown, names, links, prompt fence', () => {
   )
   assert.equal(htmlToMarkdown('a < b &amp; c\n- kept'), 'a < b & c\n- kept')
   assert.equal(htmlToMarkdown('<a href="#" data-vss-mention="x">@Dana</a> ok<script>bad()</script>'), '@Dana ok')
+  assert.equal(formatDate('2026-10-13T00:00:00Z', 'en-US'), 'Oct 13, 2026')
+  assert.match(formatDate('2026-10-13T09:30:00Z', 'en-US'), /2026, \d/)
   assert.equal(workspaceName(42, 'Überprüfe Login: SSO!'), 'ab-42-uberprufe-login-sso')
   assert.equal(workspaceName(42, '!!!'), 'ab-42')
   assert.deepEqual(linkOf('https://o', 'P', { rel: 'ArtifactLink', url: 'vstfs:///Git/Ref/p%2Fr%2FGBfeature%2Fx' }), {

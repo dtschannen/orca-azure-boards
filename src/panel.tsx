@@ -318,7 +318,7 @@ type Tone = 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 function stateTone(state: string): Tone {
   if (/^(closed|done|completed|resolved)$/i.test(state)) return 'success'
   if (/^(removed|cut)$/i.test(state)) return 'danger'
-  if (/^(new|to do|proposed|approved|design)$/i.test(state)) return 'neutral'
+  if (/^(new|to do|proposed|approved|design|inactive)$/i.test(state)) return 'neutral'
   return 'accent'
 }
 
@@ -430,7 +430,7 @@ function Detail() {
             #{item.id} · {[connection, item.project].filter(Boolean).join(' / ')}
           </Text>
         </Row>
-        <Heading level={2}>{item.title}</Heading>
+        <Heading level={1}>{item.title}</Heading>
         <Row gap="sm" align="center" wrap>
           <Badge tone={stateTone(item.state)}>{item.state}</Badge>
           {item.reason ? (

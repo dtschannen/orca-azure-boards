@@ -397,6 +397,13 @@ function fieldLabel(ref: string): string {
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
 }
 
+/** Date-only fields (target date, start date) are stored as midnight UTC: show the day alone. */
+export function formatDate(iso: string, locale?: string): string {
+  return /T00:00:00(\.0+)?Z$/.test(iso)
+    ? new Date(iso).toLocaleDateString(locale, { dateStyle: 'medium', timeZone: 'UTC' })
+    : new Date(iso).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' })
+}
+
 /** Every field the header does not show: long text as Markdown sections, the rest as values. */
 function fieldsOf(raw: RawItem): Pick<WorkItemDetail, 'fields' | 'sections'> {
   const rank = (ref: string) => ORDER.indexOf(ref) + 1 || ORDER.length + 1
@@ -413,11 +420,7 @@ function fieldsOf(raw: RawItem): Pick<WorkItemDetail, 'fields' | 'sections'> {
         raw.multilineFieldsFormat?.[ref]?.toLowerCase() === 'markdown' ? value.trim() : htmlToMarkdown(value)
       if (markdown) sections.push({ title: label, markdown: clip(markdown) })
     } else if (value) {
-      const date = /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value)
-      fields.push({
-        label,
-        value: date ? new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : value
-      })
+      fields.push({ label, value: /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value) ? formatDate(value) : value })
     }
   }
   return { fields, sections }
