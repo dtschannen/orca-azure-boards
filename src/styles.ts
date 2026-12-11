@@ -79,9 +79,15 @@ span.wit { width: 12px; height: 12px; margin: 4px 2px 0; border-radius: 2px; }
 .state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .state i { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .chip { padding: 0 8px; border-radius: 10px; background: var(--tag); color: var(--text); font-size: 12px; line-height: 20px; white-space: nowrap; }
+.avatar img { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
+.plain { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none; cursor: pointer; }
+.plain:hover { color: var(--text); }
+.turn { display: inline-flex; }
+.turn.on { animation: spin 1.1s linear infinite; }
 .avatar { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; flex: none; border-radius: 50%; color: #fff; font-size: 10px; font-weight: 600; }
 
 .commands { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 4px; padding: 6px 8px; background: var(--bg); border-bottom: 1px solid var(--line); }
+@media (max-width: 380px) { .roomy { display: none; } }
 .form-header { padding: 12px 16px 14px 12px; background: var(--bg2); border-left: 4px solid var(--blue); display: flex; flex-direction: column; gap: 8px; }
 .kind { display: flex; align-items: center; gap: 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .02em; color: var(--text2); }
 .kind .wit { margin-top: 0; }
@@ -122,6 +128,8 @@ button.link:hover .link-title { text-decoration: underline; color: var(--link); 
 .rich pre { margin: 0 0 10px; padding: 10px 12px; border-radius: 2px; background: var(--code); overflow-x: auto; }
 .rich pre code { padding: 0; background: none; }
 .rich blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--text2); }
+.rich img { max-width: 100%; height: auto; border-radius: 2px; vertical-align: middle; cursor: zoom-in; }
+.rich img:not([src]) { display: inline-block; width: 120px; height: 72px; background: var(--code); }
 .rich hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
 .rich table { display: block; overflow-x: auto; border-collapse: collapse; margin: 0 0 10px; }
 .rich th, .rich td { padding: 4px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }

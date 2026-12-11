@@ -21,7 +21,10 @@ const ui = {
   /** The open work item; kept, so the panel comes back to the item being read. */
   selected: null as { connectionId: string; id: number } | null,
   detail: null as WorkItemDetail | null,
-  comment: '',
+  /** Items opened from the open one (related work, a "#123" mention): Back returns to them. */
+  trail: [] as { connectionId: string; id: number }[],
+  /** Unsent comments, by item, so going back and forth loses nothing. */
+  comments: {} as Record<string, string>,
   draft: null as Draft | null,
   notes: {} as Record<string, Note>,
   armedDelete: null as string | null,
@@ -29,6 +32,12 @@ const ui = {
   busy: false
 }
 let listScroll = 0
+let loadedAt = 0
+/** Sections the person folded; a redraw keeps them folded. */
+const folded = new Set<string>()
+/** Pictures by connection and address: asked for once, then drawn at once on every redraw. */
+const pictures = new Map<string, string | undefined>()
+const pictureRequests = new Map<string, Promise<string | undefined>>()
 
 // ---- DOM helpers ----
 
@@ -38,10 +47,10 @@ function h(selector: string, props: Record<string, unknown> = {}, ...children: (
   const element = document.createElement(tag)
   if (classes.length) element.className = classes.join(' ')
   for (const [key, value] of Object.entries(props)) {
-    if (value === undefined || value === null || value === false) continue
+    if (value === undefined || value === null) continue
     if (key.startsWith('on')) element.addEventListener(key.slice(2), value as EventListener)
     else if (key in element && key !== 'style') (element as unknown as Record<string, unknown>)[key] = value
-    else element.setAttribute(key, String(value))
+    else if (value !== false) element.setAttribute(key, String(value))
   }
   element.append(...children.flat().filter((c): c is Node | string | number => c !== null && c !== undefined && c !== false).map((c) => (typeof c === 'number' ? String(c) : c)))
   return element
@@ -86,21 +95,67 @@ function typeIcon(item: Look & { type: string }): HTMLElement {
 const stateDot = (item: Look & { state: string }) =>
   h('span.state', {}, h('i', { style: `background:#${hex(item.stateColor) ?? stateColor(item.state)}` }), item.state)
 
-const avatar = (name: string) => h('span.avatar', { style: `background:${personaColor(name)}`, 'aria-hidden': 'true' }, initials(name))
+/** A picture from the organization as a data URL, through the worker: the frame has no network. */
+function picture(connectionId: string, url: string): Promise<string | undefined> {
+  const key = `${connectionId} ${url}`
+  let request = pictureRequests.get(key)
+  if (!request) {
+    request = orca.plugin.request('image.get', { connectionId, url }, { timeoutMs: 60000 }).then(
+      ({ src }) => (src && /^data:image\/(png|jpeg|gif|webp|bmp);base64,/.test(src) ? src : undefined),
+      () => undefined
+    )
+    void request.then((src) => pictures.set(key, src))
+    pictureRequests.set(key, request)
+  }
+  return request
+}
 
-function rich(markdown: string): HTMLElement {
-  const element = h('div.rich')
-  element.innerHTML = markdownToHtml(markdown)
+/** Initials on the person's colour, replaced by their picture once it is there. */
+function avatar(name: string, connectionId?: string, url?: string): HTMLElement {
+  const element = h('span.avatar', { style: `background:${personaColor(name)}`, 'aria-hidden': 'true' }, initials(name))
+  if (!connectionId || !url) return element
+  const show = (src: string | undefined) => src && element.replaceChildren(h('img', { src, alt: '' }))
+  const key = `${connectionId} ${url}`
+  if (pictures.has(key)) show(pictures.get(key))
+  else void picture(connectionId, url).then(show)
   return element
 }
 
-const group = (title: Child | Child[], ...children: (Child | Child[])[]) =>
-  h('details.group', { open: true }, h('summary', {}, title), ...children)
+function rich(markdown: string, connectionId: string): HTMLElement {
+  const element = h('div.rich')
+  element.innerHTML = markdownToHtml(markdown)
+  for (const image of element.querySelectorAll<HTMLImageElement>('img[data-src]')) {
+    const url = image.dataset.src ?? ''
+    const show = (src: string | undefined) => {
+      if (src) image.src = src
+      // Too large, not a picture, or not from this organization: say so and offer the address.
+      else image.replaceWith(h('a', { href: url }, `[image${image.alt ? `: ${image.alt}` : ''}]`))
+    }
+    const key = `${connectionId} ${url}`
+    if (pictures.has(key)) show(pictures.get(key))
+    else void picture(connectionId, url).then(show)
+  }
+  return element
+}
+
+function group(title: string, extra: Child, ...children: (Child | Child[])[]): HTMLElement {
+  return h(
+    'details.group',
+    {
+      id: `group-${title.replace(/\W+/g, '-')}`,
+      open: !folded.has(title),
+      ontoggle: (event: Event) => ((event.target as HTMLDetailsElement).open ? folded.delete(title) : folded.add(title))
+    },
+    h('summary', {}, title, extra),
+    ...children
+  )
+}
 
 // ---- state ----
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 const persist = () => void orca.storage.set('ui', { filter: ui.filter, selected: ui.selected }).catch(() => undefined)
+const draftKey = (item: { connectionId: string; id: number }) => `${item.connectionId}/${item.id}`
 const multiple = () => (ui.connections?.length ?? 0) > 1
 const connectionName = (id: string) => ui.connections?.find((c) => c.id === id)?.name ?? ''
 
@@ -124,36 +179,41 @@ async function loadDetail(): Promise<void> {
   render()
 }
 
-function openItem(connectionId: string, id: number): void {
-  if (!ui.selected) listScroll = window.scrollY
-  Object.assign(ui, { selected: { connectionId, id }, detail: null, start: null, comment: '' })
+function show(selected: { connectionId: string; id: number } | null): void {
+  Object.assign(ui, { selected, detail: null, start: null })
   for (const key of ['start', 'comment', 'detail']) note(key, null)
   persist()
   render()
-  window.scrollTo(0, 0)
+  window.scrollTo(0, selected ? 0 : listScroll)
   void loadDetail()
 }
 
+function openItem(connectionId: string, id: number): void {
+  if (ui.selected?.connectionId === connectionId && ui.selected.id === id) return
+  if (ui.selected) ui.trail.push(ui.selected)
+  else listScroll = window.scrollY
+  show({ connectionId, id })
+}
+
+/** Back: to the item this one was opened from, else to the list. */
 function closeItem(): void {
-  Object.assign(ui, { selected: null, detail: null, start: null })
-  persist()
-  render()
-  window.scrollTo(0, listScroll)
+  show(ui.trail.pop() ?? null)
 }
 
 async function addComment(): Promise<void> {
   const item = ui.detail
-  const text = ui.comment.trim()
+  const text = (item ? (ui.comments[draftKey(item)] ?? '') : '').trim()
   if (!item || !text || ui.busy) return
   ui.busy = true
   note('comment', null)
   render()
   try {
     const { comment } = await orca.plugin.request('comments.add', { connectionId: item.connectionId, id: item.id, text })
-    if (ui.detail === item) {
-      ui.detail = { ...item, comments: [comment, ...item.comments], commentCount: item.commentCount + 1 }
-      ui.comment = ''
-    }
+    delete ui.comments[draftKey(item)]
+    // The item may have been loaded again while the comment was on its way.
+    const open = ui.detail
+    if (open && draftKey(open) === draftKey(item) && !open.comments.some((c) => c.id === comment.id))
+      ui.detail = { ...open, comments: [comment, ...open.comments], commentCount: open.commentCount + 1 }
   } catch (error) {
     note('comment', { tone: 'bad', text: message(error) })
   }
@@ -178,6 +238,7 @@ async function refresh(): Promise<void> {
     note('list', { tone: 'bad', text: message(error) })
   }
   ui.loading = false
+  loadedAt = Date.now()
   render()
 }
 
@@ -299,6 +360,8 @@ function itemRow(item: WorkItem): HTMLElement {
         {},
         stateDot(item),
         h('span', {}, [multiple() ? connectionName(item.connectionId) : '', item.project].filter(Boolean).join(' / ')),
+        // A saved query can list other people's items.
+        ui.connections?.some((c) => c.savedQueryId) && item.assignedTo ? h('span', {}, item.assignedTo) : null,
         when(item.changedDate),
         item.workspaceId ? h('span.chip', {}, 'Workspace') : null
       )
@@ -323,7 +386,10 @@ function select(id: string, label: string, values: [string, string][], value: st
   return h(
     'select',
     { id, 'aria-label': label, onchange: (event: Event) => onchange((event.target as HTMLSelectElement).value) },
-    [[ALL, label] as [string, string], ...values].map(([v, text]) => h('option', { value: v, selected: v === value }, text))
+    // A saved choice that no item has any more stays visible, so the empty list explains itself.
+    [[ALL, label] as [string, string], ...values, ...(value === ALL || values.some(([v]) => v === value) ? [] : [[value, value] as [string, string]])].map(
+      ([v, text]) => h('option', { value: v, selected: v === value }, text)
+    )
   )
 }
 
@@ -477,7 +543,7 @@ function mainView(): HTMLElement {
   return h(
     'div',
     {},
-    h('header.top', {}, h('h1', {}, 'Work items'), button(icon('refresh'), refresh, { kind: 'subtle', title: 'Refresh', disabled: ui.loading })),
+    h('header.top', {}, h('h1', {}, 'Work items'), button(h(`span.turn${ui.loading ? '.on' : ''}`, {}, icon('refresh')), refresh, { kind: 'subtle', title: 'Refresh', disabled: ui.loading })),
     h('nav.pivot', { role: 'tablist' }, tab('items', ui.connections?.some((c) => c.savedQueryId) ? 'Query results' : 'Assigned to me'), tab('connections', 'Connections')),
     ui.view === 'items' ? itemsView() : connectionsView()
   )
@@ -513,7 +579,8 @@ function startForm(form: StartForm): HTMLElement {
 
 function discussion(item: WorkItemDetail): HTMLElement {
   return group(
-    ['Discussion', item.commentCount ? h('span.muted', {}, `(${item.commentCount})`) : null],
+    'Discussion',
+    item.commentCount ? h('span.muted', {}, `(${item.commentCount})`) : null,
     item.commentsError ? bar('bad', item.commentsError) : null,
     h(
       'div.composer',
@@ -522,8 +589,8 @@ function discussion(item: WorkItemDetail): HTMLElement {
         id: 'comment',
         placeholder: 'Add a comment.',
         'aria-label': 'Add a comment',
-        value: ui.comment,
-        oninput: (event: Event) => (ui.comment = (event.target as HTMLTextAreaElement).value),
+        value: ui.comments[draftKey(item)] ?? '',
+        oninput: (event: Event) => (ui.comments[draftKey(item)] = (event.target as HTMLTextAreaElement).value),
         onkeydown: (event: KeyboardEvent) => {
           if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) void addComment()
         }
@@ -532,7 +599,12 @@ function discussion(item: WorkItemDetail): HTMLElement {
       h('div.row', {}, button('Comment', addComment, { kind: 'primary', disabled: ui.busy }))
     ),
     item.comments.map((c) =>
-      h('article.comment', {}, avatar(c.author), h('div.bubble', {}, h('div.who', {}, h('b', {}, c.author), ' commented ', when(c.date)), rich(c.markdown)))
+      h(
+        'article.comment',
+        {},
+        avatar(c.author, item.connectionId, c.avatar),
+        h('div.bubble', {}, h('div.who', {}, h('b', {}, c.author), ' commented ', when(c.date)), rich(c.markdown, item.connectionId))
+      )
     ),
     item.commentCount > item.comments.length
       ? h('div.muted.small', { style: 'margin-top:12px' }, `Showing the newest ${item.comments.length} of ${item.commentCount} comments.`)
@@ -545,6 +617,7 @@ function relatedWork(item: WorkItemDetail): HTMLElement | null {
   const relations = [...new Set(item.related.map((r) => r.relation))]
   return group(
     'Related Work',
+    null,
     relations.flatMap((relation) => [
       h('div.relation', {}, relation),
       h(
@@ -570,10 +643,10 @@ function detailView(): HTMLElement {
   const commands = h(
     'div.commands',
     {},
-    button([icon('back'), 'Work items'], closeItem, { kind: 'subtle' }),
+    button([icon('back'), ui.trail.length ? 'Back' : 'Work items'], closeItem, { kind: 'subtle' }),
     h('span.grow'),
     button(icon('refresh'), loadDetail, { kind: 'subtle', title: 'Refresh' }),
-    item ? button([icon('open'), 'Open in Azure DevOps'], () => openExternal(item.url), { kind: 'subtle' }) : null
+    item ? button([icon('open'), h('span.roomy', {}, 'Open in Azure DevOps')], () => openExternal(item.url), { kind: 'subtle', title: 'Open in Azure DevOps' }) : null
   )
   if (!item) return h('div', {}, commands, h('div.page', {}, noteBar('detail') ?? spinner()))
   const core = (label: string, value: Child) => (value ? h('div', {}, h('dt', {}, label), h('dd', {}, value)) : null)
@@ -589,8 +662,13 @@ function detailView(): HTMLElement {
       h(
         'div.people',
         {},
-        h('span', {}, item.assignedTo ? avatar(item.assignedTo) : null, item.assignedTo || 'Unassigned'),
-        h('span.muted', {}, icon('comment'), `${item.commentCount} ${item.commentCount === 1 ? 'comment' : 'comments'}`),
+        h('span', {}, item.assignedTo ? avatar(item.assignedTo, item.connectionId, item.assignedToAvatar) : null, item.assignedTo || 'Unassigned'),
+        h(
+          'button.plain.muted',
+          { type: 'button', onclick: () => document.getElementById('group-Discussion')?.scrollIntoView({ block: 'start' }) },
+          icon('comment'),
+          `${item.commentCount} ${item.commentCount === 1 ? 'comment' : 'comments'}`
+        ),
         item.tags.map((tag) => h('span.chip', {}, tag))
       ),
       h(
@@ -621,14 +699,15 @@ function detailView(): HTMLElement {
       h(
         'div.columns',
         {},
-        h('div', {}, item.sections.map((s) => group(s.title, rich(s.markdown))), discussion(item)),
+        h('div', {}, item.sections.map((s) => group(s.title, null, rich(s.markdown, item.connectionId))), discussion(item)),
         h(
           'div',
           {},
-          item.fields.length ? group('Details', h('dl.fields', {}, item.fields.map((f) => h('div', {}, h('dt', {}, f.label), h('dd', {}, f.value))))) : null,
+          item.fields.length ? group('Details', null, h('dl.fields', {}, item.fields.map((f) => h('div', {}, h('dt', {}, f.label), h('dd', {}, f.value))))) : null,
           item.links.length
             ? group(
                 'Development',
+                null,
                 h(
                   'div.links',
                   {},
@@ -658,15 +737,36 @@ function render(): void {
   if (!focus) return
   const element = document.getElementById(focus.id) as HTMLInputElement | null
   element?.focus()
-  if (element && focus.start !== null && focus.end !== null && element.type !== 'search') element.setSelectionRange(focus.start, focus.end)
+  // Selects and buttons have no caret.
+  if (element && typeof focus.start === 'number' && typeof focus.end === 'number') element.setSelectionRange(focus.start, focus.end)
 }
 
-// Every link is a web address from Azure DevOps: open it in the browser, never in the frame.
+// Links never navigate the frame: a work item of the open organization opens here, any other web
+// address in the browser. A picture opens full size in the browser.
 document.addEventListener('click', (event) => {
-  const link = (event.target as Element | null)?.closest?.('a[href]')
+  const target = event.target as Element | null
+  const link = target?.closest?.('a[href]')
+  const image = link ? null : target?.closest?.<HTMLImageElement>('img[data-src]')
+  if (image) return openExternal(image.dataset.src ?? '')
   if (!link) return
   event.preventDefault()
-  openExternal(link.getAttribute('href') ?? '')
+  const href = link.getAttribute('href') ?? ''
+  const base = ui.connections?.find((c) => c.id === ui.selected?.connectionId)?.organizationUrl.toLowerCase()
+  const mention = /^#(\d+)$/.exec(href) ?? (base && href.toLowerCase().startsWith(`${base}/`) ? /\/_workitems\/edit\/(\d+)\/?(?:[?#].*)?$/i.exec(href) : null)
+  if (mention && ui.selected) openItem(ui.selected.connectionId, Number(mention[1]))
+  else openExternal(href)
+})
+
+// Escape goes back, as long as nobody is typing.
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || !ui.selected || ui.start) return
+  if ((event.target as Element | null)?.closest?.('input, textarea, select')) return
+  closeItem()
+})
+
+// Coming back to the panel after a while shows current items.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !ui.loading && !ui.busy && !ui.draft && loadedAt && Date.now() - loadedAt > 5 * 60_000) void refresh()
 })
 
 const saved = (await orca.storage.get('ui').catch(() => null)) as { filter?: Partial<Filter>; selected?: typeof ui.selected } | null

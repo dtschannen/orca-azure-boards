@@ -44,9 +44,14 @@ Related upstream work: [#11125](https://github.com/stablyai/orca/issues/11125),
   header; description, repro steps, acceptance criteria and other rich text with its formatting
   (headings, lists, tables, links, code); Details with every other field, custom ones included;
   Development (pull requests, commits, branches, builds, links, attachments); Related Work (press
-  an item to open it); and "Open in Azure DevOps". Two columns when the panel is wide. Images in a
-  description show as a note, since a panel cannot load Azure DevOps attachments.
-- Discussion: the newest 50 comments, and a box to add one (Ctrl/Cmd+Enter sends).
+  an item to open it); and "Open in Azure DevOps". Two columns when the panel is wide.
+- Pictures: screenshots in a description or comment and people's profile pictures are loaded by
+  the worker from the organization and shown in place (up to 700 KB each; a larger or foreign
+  picture shows as a link). Click a picture to open it full size in the browser.
+- Mentions: `#123` and links to a work item of the same organization open that item in the panel;
+  *Back* (or Escape) returns to where you came from. Other links open in the browser.
+- Discussion: the newest 50 comments, and a box to add one (Ctrl/Cmd+Enter sends). An unsent
+  comment is kept per item while the panel is open.
 - Start workspace: pick an Orca project (remembered per Azure DevOps project); the plugin creates
   a workspace named `ab-<id>-<title>` and starts the agent from Settings with the work item in
   the prompt, marked as untrusted task data. It keeps its own work item ↔ workspace link list
