@@ -11,7 +11,7 @@
   "repository": "https://github.com/dtschannen/orca-azure-boards",
   "license": "MIT",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.259"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -25,11 +25,39 @@
         "entry": "src/panel.tsx",
         "ui": "components"
       }
+    ],
+    "settings": [
+      {
+        "key": "agent",
+        "title": "Agent",
+        "description": "The agent Orca starts in a workspace created from a work item, as Orca names it (for example claude, codex, opencode).",
+        "type": "string",
+        "default": "claude",
+        "placeholder": "claude"
+      }
     ]
   },
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:create"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "workspace:write"
     }
   ]
 }
