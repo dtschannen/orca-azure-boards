@@ -30,6 +30,16 @@ test('renders what the worker writes: blocks, lists, tables, marks, links', () =
   assert.equal(markdownToHtml('- a\n- b\n\n- c\n  more\ntext'), '<ul><li>a</li><li>b</li><li>c<br>more</li></ul><p>text</p>')
   assert.equal(markdownToHtml('snake_case_name and 2 * 3 * 4'), '<p>snake_case_name and 2 * 3 * 4</p>')
   assert.equal(markdownToHtml('*[image: a]*text *[image]*'), '<p><em>[image: a]</em>text <em>[image]</em></p>')
+  // Found in review: numbers, mixed lists, breaks in an item, brackets and parentheses, umlauts.
+  assert.equal(markdownToHtml('15. März: Go-live\n\n20. April: Abschluss'), '<ol><li value="15">März: Go-live</li><li value="20">April: Abschluss</li></ol>')
+  assert.equal(markdownToHtml('1. a\n1. b\n1. c'), '<ol><li>a</li><li>b</li><li>c</li></ol>')
+  assert.equal(markdownToHtml('3. a\n4. b'), '<ol><li value="3">a</li><li>b</li></ol>')
+  assert.equal(markdownToHtml('1. One  \n  more\n2. Two\n\n- x'), '<ol><li>One<br>more</li><li>Two</li></ol><ul><li>x</li></ul>')
+  assert.equal(markdownToHtml('## Upgrade auf C#\n\n## Closed ##'), '<h2>Upgrade auf C#</h2><h2>Closed</h2>')
+  assert.equal(
+    markdownToHtml('[[Bug] Foo](<https://a.example/1>) [Foo](https://a.example/Foo_(Begriff)) Maß_einheit_ändern _kursiv_ über*all*es *ja*'),
+    '<p><a href="https://a.example/1">[Bug] Foo</a> <a href="https://a.example/Foo_(Begriff)">Foo</a> Maß_einheit_ändern <em>kursiv</em> über*all*es <em>ja</em></p>'
+  )
 })
 
 test('never lets work item text become markup', () => {
@@ -40,16 +50,24 @@ test('never lets work item text become markup', () => {
       '`<b onclick=alert(5)>`',
       '\u00000\u0000',
       '| <i>h</i> |\n| --- |\n| <svg onload=alert(6)> |',
-      '![x" onerror="alert(7)](<https://a.example/i.png"onload="alert(8)>) ![y](javascript:alert(9))'
+      '![x" onerror="alert(7)](<https://a.example/i.png"onload="alert(8)>) ![y](javascript:alert(9))',
+      // Found in review: an address must not swallow a finished link, picture or code span.
+      'https://a.example/[x](<https://b.example/onmouseover=alert(10)//>)',
+      '[y](https://a.example/[x](<https://b.example/onclick=alert(11)//>))',
+      '[x](<https://a.example/![b](<https://c.example/onclick=alert(12)//>)>)',
+      '![`c` [l](<https://d.example/onerror=alert(13)//>)](https://a.example/i.png) <https://a.example/`onfocus=alert(14)`>'
     ].join('\n\n')
   )
   // Only the tags the renderer writes itself, and no attribute but href, data-src and alt, each
   // closed by its own quote: quotes from the text are escaped.
   const tags = [...html.matchAll(/<\/?([a-z0-9]+)([^>]*)>/g)]
   assert.ok(tags.every(([, tag]) => /^(p|a|code|table|thead|tbody|tr|th|td|br|img|em)$/.test(tag)), html)
-  assert.deepEqual(tags.map(([, , attributes]) => attributes).filter(Boolean), [
+  const attributes = tags.map(([, , list]) => list).filter(Boolean)
+  assert.deepEqual(attributes.slice(0, 2), [
     ' href="https://a.example/&quot;onmouseover=&quot;alert(4)"',
     ' data-src="https://a.example/i.png&quot;onload=&quot;alert(8)" alt="x&quot; onerror=&quot;alert(7)"'
   ])
+  // Every attribute list is exactly href, or data-src and alt, with no quote inside a value.
+  for (const list of attributes) assert.match(list, /^(?: href="[^"<>]*"| data-src="[^"<>]*" alt="[^"<>]*")$/, `${list}\n${html}`)
   assert.ok(!html.includes('javascript:alert(3)">'))
 })
