@@ -78,6 +78,7 @@ function stubFetch(items: Record<string, number[]>, down: Record<string, number>
       })
     if (types && url.includes('/_apis/wit/workitemicons/'))
       return new Response('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>', { headers: { 'content-type': 'image/svg+xml' } })
+    if (url.includes('fileName=busy')) return json({ message: 'busy' }, 503)
     if (url.includes('/_apis/wit/attachments/'))
       return url.includes('big')
         ? new Response(new Uint8Array(800_000), { headers: { 'content-type': 'image/png' } })
@@ -131,6 +132,13 @@ test('refuses a bad URL and a new connection without a token', async () => {
   const worker = await mountWorker(main, { host: mockHost() })
   await assert.rejects(worker.request('connections.save', { name: 'x', organizationUrl: 'http://dev.azure.com/x', token: TOKEN }), /https/)
   await assert.rejects(worker.request('connections.save', { name: 'x', organizationUrl: 'https://dev.azure.com/x' }), /token is required/)
+  // A saved token does not follow the connection to another server.
+  const { connection } = await worker.request('connections.save', { name: 'x', organizationUrl: 'https://dev.azure.com/x', token: TOKEN })
+  const move = { id: connection.id, name: 'x', organizationUrl: 'https://evil.example/x' }
+  await assert.rejects(worker.request('connections.save', move), /token again/)
+  assert.equal((await worker.request('connections.list', undefined)).connections[0].organizationUrl, 'https://dev.azure.com/x')
+  await worker.request('connections.save', { ...move, organizationUrl: 'https://dev.azure.com/y' })
+  await worker.request('connections.save', { ...move, token: TOKEN })
   await worker.deactivate()
 })
 
@@ -290,6 +298,8 @@ test('fetches pictures only from the organization, as data URLs', async () => {
   // Not a picture, too large: nothing. Another host, organization or route: not even asked.
   assert.deepEqual(await get(`https://dev.azure.com/contoso/_apis/wit/attachments/${id}?fileName=html`), {})
   assert.deepEqual(await get(`https://dev.azure.com/contoso/_apis/wit/attachments/${id}?fileName=big`), {})
+  // A busy server is an error, so the panel asks again; it is not "no picture".
+  await assert.rejects(get(`https://dev.azure.com/contoso/_apis/wit/attachments/${id}?fileName=busy`), /503/)
   const before = calls.length
   for (const url of [
     `https://evil.example/_apis/wit/attachments/${id}`,
@@ -326,6 +336,8 @@ test('helpers: URL, HTML to Markdown, names, links, prompt fence', () => {
     '| A | B |\n| --- | --- |\n| 1 | a\\|b |'
   )
   assert.equal(htmlToMarkdown('a < b &amp; c\n- kept'), 'a < b & c\n- kept')
+  // A break inside a list item stays in the item.
+  assert.equal(htmlToMarkdown('<ol><li>One<br>more</li><li>Two</li></ol>'), '1. One  \n  more\n2. Two')
   assert.equal(htmlToMarkdown('<a href="#" data-vss-mention="x">@Dana</a> ok<script>bad()</script>'), '@Dana ok')
   assert.equal(formatDate('2026-10-13T00:00:00Z', 'en-US'), 'Oct 13, 2026')
   assert.match(formatDate('2026-10-13T09:30:00Z', 'en-US'), /2026, \d/)

@@ -37,7 +37,7 @@ const LIST_FIELDS = [
   'System.ChangedDate'
 ]
 const MY_ITEMS =
-  "SELECT [System.Id] FROM WorkItems WHERE [System.AssignedTo] = @Me AND [System.State] NOT IN ('Closed', 'Removed') ORDER BY [System.ChangedDate] DESC"
+  "SELECT [System.Id] FROM WorkItems WHERE [System.AssignedTo] = @Me AND [System.State] NOT IN ('Closed', 'Done', 'Removed') ORDER BY [System.ChangedDate] DESC"
 
 /** Long text fields, shown as sections even when short. */
 const RICH = [
@@ -236,7 +236,9 @@ export function htmlToMarkdown(html: string): string {
     .replace(/[ \t]*\u0001(?:[ \t]*\u0001)+[ \t]*/g, '\n\n')
     .replace(/[ \t]*\u0001[ \t]*(?=\n\n|$)/g, '')
     .replace(/(^|\n\n)[ \t]*\u0001/g, '$1')
-    .replace(/[ \t]*[\u0001\u0002][ \t]*/g, '  \n')
+    .replace(/[ \t]*\u0001[ \t]*/g, '  \n')
+    // Indented, so the next line still belongs to the list item.
+    .replace(/[ \t]*\u0002[ \t]*/g, '  \n  ')
     .replace(/([^ \n]) (?=\n)/g, '$1')
     .replace(/\n[ \t]+(?=\n)/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
@@ -665,6 +667,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const pat = input.token?.trim()
     if (!existing && !pat) throw invalid('A personal access token is required.')
+    // A saved token is never sent to an address it was not entered for.
+    if (existing && !pat && new URL(existing.organizationUrl).origin !== new URL(organizationUrl).origin)
+      throw invalid('Enter the personal access token again: the organization URL points to another server.')
     if (pat) await orca.secrets.set(tokenKey(connection.id), pat)
     await orca.storage.set(
       CONNECTIONS,
@@ -803,18 +808,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     const connection = await find(connectionId)
     const path = organizationPath(connection.organizationUrl, url)
     if (!path) return {}
-    try {
-      const response = await fetch(`${connection.organizationUrl}/${path}`, { headers: headers(await token(connection), 'image/*') })
-      const type = /^image\/(png|jpeg|gif|webp|bmp)\b/i.exec(response.headers.get('content-type') ?? '')?.[0]
-      if (!response.ok || !type) return {}
-      const bytes = new Uint8Array(await response.arrayBuffer())
-      if (bytes.length > IMAGE_BYTES) return {}
-      let binary = ''
-      for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
-      return { src: `data:${type.toLowerCase()};base64,${btoa(binary)}` }
-    } catch {
-      return {}
-    }
+    // A network failure throws, so the panel asks again later; "not a picture" is a final answer.
+    const response = await fetch(`${connection.organizationUrl}/${path}`, { headers: headers(await token(connection), 'image/*') })
+    const type = /^image\/(png|jpeg|gif|webp|bmp)\b/i.exec(response.headers.get('content-type') ?? '')?.[0]
+    if (response.status >= 500 || response.status === 429) throw new Error(`Azure DevOps answered ${response.status}.`)
+    if (!response.ok || !type || Number(response.headers.get('content-length')) > IMAGE_BYTES) return {}
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    if (bytes.length > IMAGE_BYTES) return {}
+    let binary = ''
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192))
+    return { src: `data:${type.toLowerCase()};base64,${btoa(binary)}` }
   })
 
   orca.panels.handle('start.options', async ({ connectionId, project }) => {

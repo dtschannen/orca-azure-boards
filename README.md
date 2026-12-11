@@ -36,8 +36,8 @@ Related upstream work: [#11125](https://github.com/stablyai/orca/issues/11125),
 - Looks like Azure DevOps: its font stack and colours in Orca's light or dark theme, and each
   project's own work item type icons, type colours, state colours and field names, read from the
   organization. When they cannot be read, the default Azure DevOps colours are used.
-- Panel: work items from all connections, or one: open items assigned to you (state not Closed
-  or Removed, newest change first), or a saved query per connection. Filter by connection, type
+- Panel: work items from all connections, or one: open items assigned to you (state not Closed,
+  Done or Removed, newest change first), or a saved query per connection. Filter by connection, type
   and state, and search by title or id. A connection that fails shows its error above the list
   and does not hide the others.
 - Work item form: type, id, title, assignee, tags, state, reason, area and iteration in the
