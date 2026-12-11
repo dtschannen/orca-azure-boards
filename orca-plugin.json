@@ -22,8 +22,8 @@
         "id": "azure-boards",
         "title": "Azure Boards",
         "icon": "layers",
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.ts",
+        "ui": "html"
       }
     ],
     "settings": [
