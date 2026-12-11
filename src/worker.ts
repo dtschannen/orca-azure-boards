@@ -268,7 +268,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       (await connections()).filter((c) => c.id !== id)
     )
     await orca.secrets.delete(tokenKey(id))
-    return { ok: true }
+    return { ok: true as const }
   })
 
   orca.panels.handle('connections.test', async ({ id }) => {
@@ -283,9 +283,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       // connectionData answers for any valid token; a query proves Work Items (Read) too.
       await queryIds(connection, pat, 1)
       const user = data.authenticatedUser
-      return { ok: true, user: user?.customDisplayName || user?.providerDisplayName || 'unknown user' }
+      return { ok: true as const, user: user?.customDisplayName || user?.providerDisplayName || 'unknown user' }
     } catch (error) {
-      return { ok: false, error: (error as Error).message }
+      return { ok: false as const, error: (error as Error).message }
     }
   })
 
